@@ -1,0 +1,8 @@
+*.out
+*.o
+*.so
+*.a
+*.dll
+*/**/build/
+*/**/build-dbg/
+*/**/.cache/

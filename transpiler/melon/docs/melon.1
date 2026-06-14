@@ -1,0 +1,168 @@
+.\" Manpage for melon.
+.\" Contact the project at https://github.com/nots1dd/tibs to report bugs.
+.TH MELON 1 "2026-05-29" "melon 0.3.0" "Melon Manual"
+.SH NAME
+melon \- declarative frontend for CMake-based native builds
+.SH SYNOPSIS
+.B melon
+[\fIGLOBAL OPTIONS\fR]
+.I COMMAND
+[\fICOMMAND OPTIONS\fR]
+.I FILE
+.SH DESCRIPTION
+.B melon
+is a declarative build DSL and transpiler that lowers human\-friendly
+target descriptions into modern, target\-based CMake. It is not a
+replacement for CMake, compilers, linkers, or package managers \- it is
+the readable frontend that drives them.
+.PP
+A single invocation runs one stage of the transpilation pipeline against
+a Melon source file: lexing, parsing, AST inspection, semantic analysis,
+build\-graph lowering, or backend code emission. Each stage produces
+diagnostics with source spans, fix\-it suggestions, and an actionable
+exit status, so
+.B melon
+slots cleanly into CI pipelines and editor integrations.
+.SH GLOBAL OPTIONS
+.TP
+.B \-h, \-\-help
+Print the help screen for
+.B melon
+or for the selected subcommand and exit.
+.TP
+.B \-V, \-\-version
+Print the melon version and exit.
+.TP
+.B \-\-no\-color
+Disable ANSI colors in diagnostics and help. Useful for log files and
+terminals that do not honor escape sequences.
+.TP
+.B \-\-ascii
+Disable Unicode box\-drawing characters; falls back to plain ASCII for
+diagnostics and help.
+.TP
+.B \-\-no\-banner
+Suppress the framed project banner in
+.B \-\-help
+output. Pair with
+.B \-\-no\-color
+for plain\-text help suitable for piping into
+.BR less (1).
+.TP
+.B \-\-profile
+Print per\-stage timing and memory diagnostics for the pipeline on
+completion. The report is written to standard error.
+.TP
+.B \-\-suppress \fICODE\fR, \-W \fICODE\fR
+Suppress diagnostics with the given code (e.g.
+.B \-\-suppress S002
+silences every unresolved-identifier diagnostic). The flag is
+repeatable. Codes are case-insensitive. Run
+.B melon explain CODE
+to see what a code means.
+.TP
+.B \-\-Werror, \-\-warnings\-as\-errors
+Treat all Warning-severity diagnostics as Errors. Combined with the
+exit code, this lets CI fail on any warning.
+.TP
+.B \-\-no\-warnings
+Hide every Warning-severity diagnostic. Errors and notes still print.
+.TP
+.B \-\-no\-notes
+Hide every Note-severity diagnostic. Errors and warnings still print.
+.SH COMMANDS
+.SS lex \fIFILE\fR
+Run the lexer over
+.IR FILE
+and print the resulting token stream. Useful for inspecting how source
+text is tokenized when debugging grammar issues.
+.SS parse \fIFILE\fR
+Run the lexer and parser, reporting any parse diagnostics. Exits
+non\-zero if the file fails to parse.
+.SS ast \fIFILE\fR
+Parse
+.IR FILE
+and pretty\-print the resulting AST in a human\-readable tree form.
+.SS ast\-json \fIFILE\fR
+Parse
+.IR FILE
+and dump the AST as a JSON document on standard output, suitable for
+tooling and editor integrations.
+.SS sema \fIFILE\fR
+Run the full semantic analysis pipeline over
+.IR FILE
+and report any semantic diagnostics (unknown identifiers, type
+mismatches, illegal property values, and so on).
+.SS graph \fIFILE\fR
+Run semantic analysis and the graph\-lowering pass, then print the
+lowered semantic build graph for
+.IR FILE .
+.SS explain \fICODE\fR
+Print the title and description of a diagnostic code. Useful for understanding what a given diagnostic means without grepping
+.B include/Melon/Diagnostics/ErrorCodes.hpp .
+.B Example:
+.RS
+.B melon explain S002
+.RE
+.SS backend \fIFILE\fR
+Run the full pipeline (parse \[->] sema \[->] graph \[->] backend\-lowering)
+and emit the build files for the selected backend.
+.PP
+.B Options for \fIbackend\fR:
+.RS
+.TP
+.BR \-\-name ", " \-\-backend ", " \-b " " \fINAME\fR
+Backend to emit. Currently only
+.B cmake
+is supported. Defaults to
+.BR cmake .
+.TP
+.BR \-o ", " \-\-output " " \fIPATH\fR
+Write the generated build file to
+.IR PATH
+instead of standard output. Intermediate directories are created if
+needed.
+.RE
+.SH EXIT STATUS
+.TP
+.B 0
+Success.
+.TP
+.B 1
+The pipeline ran but produced errors (parse failure, semantic error,
+graph validation failure, backend emit failure, or IO error).
+.TP
+.B 2
+A CLI usage error \- for example an unknown backend was requested.
+Higher values may be returned by the CLI parser itself when arguments
+are malformed.
+.SH EXAMPLES
+Lex a source file and inspect the token stream:
+.PP
+.RS
+.B melon lex examples/hello.melon
+.RE
+.PP
+Generate CMake from a Melon project and write it to disk:
+.PP
+.RS
+.B melon backend \-\-name cmake project.melon \-o CMakeLists.txt
+.RE
+.PP
+Render plain\-text help for piping into a pager:
+.PP
+.RS
+.B melon \-\-no\-color \-\-no\-banner \-\-help
+.RE
+.PP
+Profile a full backend run:
+.PP
+.RS
+.B melon \-\-profile backend project.melon \-o build/CMakeLists.txt
+.RE
+.SH SEE ALSO
+.BR cmake (1)
+.SH AUTHORS
+The Melon project. Source and issue tracker:
+.UR https://github.com/nots1dd/tibs
+.UE .

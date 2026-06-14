@@ -1,0 +1,51 @@
+project "example-project" {
+
+    message "hello there"
+    let h = 99
+
+
+    namespace hello
+    {
+
+    executable "app" {
+        sources [ 
+            "src/main.cpp",
+        ]
+        
+
+        include_dirs [
+            "include"
+        ]
+
+        defines [
+            "DEBUG",
+            "ENABLE_LOGGING"
+        ]
+
+        depends [
+            lexer,
+        ]
+
+    }
+
+    executable "lexer" {
+        sources [
+            "src/Lexer/Lexer.cc"
+        ]
+
+        include_dirs [
+            "include/Melon"
+        ]
+    }
+
+    }
+
+    namespace test
+    {
+      executable "app" 
+      {
+        sources ["src/main.cpp"]
+        depends [hello::lexer]
+      }
+    }
+}

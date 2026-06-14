@@ -1,0 +1,239 @@
+#include <Tibs/Package/DependencyPrelude.hpp>
+
+#include <array>
+#include <fstream>
+#include <sstream>
+#include <vector>
+
+#include <Tibs/Error.hpp>
+
+namespace Tibs::Package
+{
+
+namespace
+{
+
+auto quote(const std::filesystem::path& path) -> std::string
+{
+  return "\"" + path.generic_string() + "\"";
+}
+
+//
+// Best-effort discovery of a dependency's public header roots. Most C/C++ libs
+// keep them under include/ (or single_include/, inc/); a lib whose headers sit
+// at the repo root falls back to the root itself. This is what lets a consumer
+// write `#include "ankerl/unordered_dense.h"` after simply adding the dep.
+//
+auto detect_include_dirs(const std::filesystem::path& source)
+  -> std::vector<std::filesystem::path>
+{
+  std::vector<std::filesystem::path> dirs;
+
+  std::error_code                     ec;
+  constexpr std::array<const char*, 3> candidates{"include", "single_include", "inc"};
+
+  for (const char* candidate : candidates)
+  {
+    const auto dir = source / candidate;
+    if (std::filesystem::is_directory(dir, ec))
+    {
+      dirs.push_back(dir);
+    }
+  }
+
+  if (dirs.empty() && !source.empty())
+  {
+    dirs.push_back(source); // headers live at the repo root
+  }
+
+  return dirs;
+}
+
+//
+// Put a source dependency's header roots on the consuming project's include
+// path. Directory-scoped (the prelude is include()d right after project(), so
+// this reaches the targets melon defines below) and marked SYSTEM so the
+// third-party headers don't trip the project's own warning flags. This is what
+// makes a dependency's headers resolve without the consumer having to wire up an
+// explicit link to the dep's CMake target.
+//
+auto emit_include_dirs(std::ostream& out, const std::vector<std::filesystem::path>& dirs) -> void
+{
+  if (dirs.empty())
+  {
+    return;
+  }
+
+  out << "include_directories(SYSTEM";
+  for (const auto& dir : dirs)
+  {
+    out << "\n    " << quote(dir);
+  }
+  out << "\n)\n";
+}
+
+//
+// A header-only dependency exposes itself through an INTERFACE target so it can
+// also be linked explicitly. If the desired link name is namespaced (foo::bar),
+// CMake forbids it as a real target name, so we create a concrete target and an
+// ALIAS.
+//
+auto emit_header_only(std::ostream& out, const ResolvedDependency& dep) -> void
+{
+  const auto concrete = dep.name + "_tibs_iface";
+
+  out << "add_library(" << concrete << " INTERFACE)\n";
+
+  for (const auto& dir : detect_include_dirs(dep.source_path))
+  {
+    out << "target_include_directories(" << concrete << " INTERFACE " << quote(dir) << ")\n";
+  }
+
+  if (!dep.link_target.empty() && dep.link_target != concrete)
+  {
+    out << "add_library(" << dep.link_target << " ALIAS " << concrete << ")\n";
+  }
+}
+
+auto emit_one(std::ostream& out, const ResolvedDependency& dep) -> void
+{
+  out << "\n# --- " << dep.name << " (" << to_string(dep.kind) << ") ---\n";
+
+  //
+  // Whether we have an on-disk source tree whose headers we should expose to the
+  // consuming project (set for every source/cached path below).
+  //
+  bool expose_headers = false;
+
+  const auto add_subdirectory = [&]
+  {
+    out << "add_subdirectory(" << quote(dep.source_path) << " "
+        << "\"${CMAKE_BINARY_DIR}/_tibs/" << dep.name << "\" EXCLUDE_FROM_ALL)\n";
+  };
+
+  switch (dep.kind)
+  {
+    case SourceKind::Git:
+    case SourceKind::Path:
+      if (dep.is_cmake_project)
+      {
+        add_subdirectory();
+      }
+      else
+      {
+        emit_header_only(out, dep);
+      }
+      expose_headers = true;
+      break;
+
+    case SourceKind::System:
+      //
+      // Prefer a tibs-managed copy when the resolver found one in the .tibs
+      // cache (source_path set on a System dep): build it from source instead of
+      // the system find_package, so .tibs wins over a system-wide install.
+      //
+      if (!dep.source_path.empty() && dep.is_cmake_project)
+      {
+        out << "# preferring .tibs cache over system find_package\n";
+        add_subdirectory();
+        expose_headers = true;
+      }
+      else
+      {
+        out << "find_package(" << dep.name << " REQUIRED)\n";
+      }
+      break;
+
+    case SourceKind::Conan:
+    case SourceKind::Vcpkg:
+      //
+      // A tibs-cached copy (if any) still wins; otherwise install is delegated
+      // to the native tool and the package is surfaced via find_package
+      // (CMAKE_PREFIX_PATH / toolchain wiring is the next bridge increment).
+      //
+      if (!dep.source_path.empty() && dep.is_cmake_project)
+      {
+        out << "# preferring .tibs cache over " << to_string(dep.kind) << "\n";
+        add_subdirectory();
+        expose_headers = true;
+      }
+      else
+      {
+        out << "# resolved via " << to_string(dep.kind) << " (" << dep.source_url << ")\n";
+        out << "find_package(" << dep.name << " REQUIRED)\n";
+      }
+      break;
+  }
+
+  //
+  // For an add_subdirectory'd dep, its CMake target carries the include dirs
+  // through its INTERFACE — but only for targets that *link* it. Many users just
+  // add a dep and #include its header, so we additionally surface the detected
+  // header roots project-wide. Harmless duplication for the header-only case.
+  //
+  if (expose_headers && !dep.source_path.empty())
+  {
+    emit_include_dirs(out, detect_include_dirs(dep.source_path));
+  }
+}
+
+} // namespace
+
+auto DependencyPrelude::generate(const std::vector<ResolvedDependency>& resolved) -> std::string
+{
+  std::ostringstream out;
+
+  out << "# ============================================================\n";
+  out << "#  Generated by tibs — DO NOT EDIT.\n";
+  out << "#  Dependency prelude: makes resolved third-party targets\n";
+  out << "#  available. Regenerated on every `tibs build`.\n";
+  out << "# ============================================================\n";
+
+  if (resolved.empty())
+  {
+    out << "# (no dependencies)\n";
+  }
+
+  for (const auto& dep : resolved)
+  {
+    emit_one(out, dep);
+  }
+
+  return out.str();
+}
+
+auto DependencyPrelude::write(const std::filesystem::path& path,
+                              const std::vector<ResolvedDependency>& resolved) -> void
+{
+  std::error_code ec;
+  std::filesystem::create_directories(path.parent_path(), ec);
+
+  const auto contents = generate(resolved);
+
+  //
+  // cmake include()s this file, so a rewrite with a fresh mtime would force a
+  // full reconfigure on the next build. The output is deterministic, so skip
+  // the write when it would be byte-identical to what is already on disk.
+  //
+  {
+    std::ifstream      existing(path, std::ios::binary);
+    std::ostringstream current;
+    current << existing.rdbuf();
+
+    if (existing && current.str() == contents)
+    {
+      return;
+    }
+  }
+
+  std::ofstream stream(path);
+
+  if (!stream)
+  {
+    throw TibsError("failed to write dependency prelude '" + path.string() + "'");
+  }
+
+  stream << contents;
+}
+
+} // namespace Tibs::Package
