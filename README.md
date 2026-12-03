@@ -55,7 +55,7 @@ cmake -S tibs -B tibs/build -G Ninja && cmake --build tibs/build
 
 tibs new hello && cd hello
 tibs add fmt --git https://github.com/fmtlib/fmt --tag 10.2.1 --link fmt::fmt
-# edit build.melon: add  link [ "fmt::fmt" ]  to the executable
+# edit build.melon: add  deps [ "fmt::fmt" ]  to the executable
 tibs run            # resolve → transpile → cmake → build → run
 tibs tree           # show the pinned dependency graph
 tibs vendor         # snapshot deps into deps/ for offline builds
@@ -72,13 +72,13 @@ tibs vendor         # snapshot deps into deps/ for offline builds
 | `tibs test [--release]` | build, then run `ctest` |
 | `tibs clean` | remove the build directory |
 | `tibs destroy [--yes]` | remove all tibs-generated artifacts (`build/`, generated `CMakeLists.txt`, `tibs.lock`, `_tibs/`, `deps/`) |
-| `tibs add <name> <source>` | add a dependency to `tibs.toml` (sources below) |
+| `tibs add <name> <source>` | add a dependency to `tibs.toml` and refresh `tibs.lock` (sources below; conan/vcpkg packages are auto-installed when missing from their cache) |
 | `tibs remove <name>` | remove a dependency from `tibs.toml` |
 | `tibs update` | re-resolve all deps from the network and refresh `tibs.lock` |
 | `tibs tree` | print the pinned dependency graph (instant local read of `tibs.lock`) |
 | `tibs vendor` | copy source deps into `deps/` — build fully offline afterwards |
-| `tibs cache list` (`ls`) | list cached packages: version, commit, size, location, usage |
-| `tibs cache remove <pkg>` | delete one cached package (name, slug or commit prefix) |
+| `tibs cache list` (`ls`) | list cached packages: version, commit, size, location, usage — plus per-section statistics for the conan cache and vcpkg installed trees when those tools are installed |
+| `tibs cache remove <pkg> [--global]` | delete a cached package (name, slug or commit prefix) — searches the tibs cache **and** the conan/vcpkg caches; when found in more than one, it asks which to delete from, unless `--global` removes from all |
 | `tibs cache clean [--yes]` | delete the whole global cache |
 | `tibs cache update [<pkg>]` | re-fetch a package's tag/branch to its latest commit |
 | `tibs fmt` / `tibs lint` | `clang-format` / `clang-tidy` over the sources |
@@ -109,7 +109,12 @@ OpenSSL = { system = true }
 you) describes the actual build targets in the melon DSL — see
 [`transpiler/README.md`](transpiler/README.md) and `transpiler/melon/docs/` for
 the language spec. External deps are linked from `build.melon` via
-`link [ "fmt::fmt" ]`.
+`deps [ "fmt::fmt" ]`.
+
+The manifest's `cpp_standard` is the default C++ standard: it applies to every
+target that doesn't declare `cpp_std` itself in `build.melon`. An explicit
+`cpp_std` in `build.melon` supersedes the one mentioned in `tibs.toml`. Ensure that
+they either match or do not mention it in the melon file for consistency.
 
 ### Dependency sources
 
@@ -118,14 +123,59 @@ the language spec. External deps are linked from `build.melon` via
 | **git** | `{ git = "URL", tag = "v1", link = "fmt::fmt" }` (or `branch` / `rev`; `tag` and `branch` are mutually exclusive) | pinned to an exact commit, fetched once into the shared cache → `add_subdirectory` (or a synthesised `INTERFACE` target if header-only) |
 | **path** | `{ path = "../mylib" }` | canonicalised → `add_subdirectory` of the local tree |
 | **system** | `{ system = true }` | `find_package(<name> REQUIRED)` |
-| **conan** | `{ conan = "boost/1.84.0" }` | `find_package(<name> REQUIRED)` (bridge) |
-| **vcpkg** | `{ vcpkg = "zlib" }` | `find_package(<name> REQUIRED)` (bridge) |
+| **conan** | `{ conan = "boost/1.84.0" }` | detected in the local conan cache → INTERFACE target; otherwise `find_package(<name> REQUIRED)` (bridge) |
+| **vcpkg** | `{ vcpkg = "zlib" }` | detected in the vcpkg installed tree → INTERFACE target; otherwise `find_package(<name> REQUIRED)` (bridge) |
 
 `link` overrides the CMake target name (defaults to the dep name). Header-only
 usage needs nothing more: the prelude detects public header roots
 (`include/`, `single_include/`, `inc/`, else the repo root) and puts them on
 your include path as SYSTEM headers, so `#include "ankerl/unordered_dense.h"`
 works right after `tibs add`.
+
+### Adding dependencies (`tibs add`)
+
+Each source kind maps to one set of `tibs add` flags:
+
+```bash
+# git — pinned by tag (--tag also accepts a branch; --rev pins an exact commit)
+tibs add fmt --git https://github.com/fmtlib/fmt --tag 10.2.1 --link fmt::fmt
+
+# path — a local directory (monorepo layout or development override)
+tibs add mylib --path ../mylib
+
+# system — found via find_package (e.g. an installed OpenSSL)
+tibs add OpenSSL --system
+
+# conan — a conan package reference, surfaced via find_package
+tibs add boost --conan boost/1.84.0
+
+# vcpkg — a vcpkg port name, surfaced via find_package
+tibs add zlib --vcpkg zlib
+```
+
+Exactly one source flag (`--git` / `--path` / `--system` / `--conan` /
+`--vcpkg`) must be given per invocation. If `--tag` and `--rev` are both
+given, the exact commit in `--rev` wins. `--link` is optional and overrides
+the CMake target the project links against (defaults to the dependency
+name). Adding a name that already exists replaces its entry in `tibs.toml`.
+
+For conan and vcpkg deps, tibs first probes the native local cache (the conan
+cache via `conan list` / `conan cache path`, the vcpkg installed tree via
+`$VCPKG_ROOT` or the `vcpkg` executable). When the package is already there it
+is wired directly into the build as an interface target — no install step and
+no toolchain wiring needed. When the tool is installed but the package is
+missing from its cache, `tibs add` runs `conan install` / `vcpkg install`
+automatically.
+
+Adding a conan/vcpkg dep is all-or-nothing: if the tool isn't installed, or
+the install fails, `tibs add` fails with an error and leaves `tibs.toml`
+untouched. The `find_package` fallback only applies to conan/vcpkg deps that
+were written into `tibs.toml` by hand and whose native cache doesn't have the
+package — those assume the package is discoverable at build time (e.g. on
+`CMAKE_PREFIX_PATH` or under the vcpkg toolchain).
+
+`tibs add` also refreshes `tibs.lock` right away, so the new dep is pinned
+immediately (unchanged deps keep their locked pins and skip the network).
 
 Resolution details to note:
 
@@ -149,23 +199,21 @@ Resolution details to note:
 
 ### Beyond CMake: other backends
 
-Resolution is **backend-agnostic**. Everything in this section — the cache, the
-lockfile, vendoring — lives entirely in tibs, not in any generated build file.
-Today melon emits CMake and Ninja, and more backends are planned
-(**Meson, GN, Make**, …). When a new backend lands:
+Dependency resolution is independent of the backend. The cache, the lockfile
+and vendoring are managed entirely by tibs; none of it is tied to the generated
+build files. Melon currently emits CMake and Ninja, and more backends are
+planned (Meson, GN, Make, …). What that means in practice:
 
-- **Your `tibs.toml` and `tibs.lock` don't change.** The resolved dependency
-  graph is the same input for every backend; only the emitted build files
-  differ. Just as today's build gets a `dependencies.cmake` prelude, each new
-  backend will get the equivalent wiring for its own syntax.
-- **The cache is shared across backends too.** A dep fetched for a CMake
-  project is instantly available to a Meson- or Makefile-based project —
-  the "fetch once, reuse everywhere" rule applies across backends as well as
-  across projects.
-- **No backend-specific dependency machinery, ever.** tibs will never emit
-  FetchContent, Meson wraps, GN `deps` fetches, or Make-recipe downloads. Deps
-  are always resolved by tibs itself and handed to the backend as plain source
-  trees.
+- `tibs.toml` and `tibs.lock` are backend-independent. The resolved dependency
+  graph is computed once and handed to whichever backend is selected; only the
+  emitted build files change. Today's build includes a generated
+  `dependencies.cmake` prelude; a new backend would receive the equivalent
+  wiring in its own syntax instead.
+- The cache is shared between backends. A dep fetched for a CMake project is
+  already on disk for a Meson or Makefile project that pins the same commit.
+- tibs does not use each backend's own dependency mechanism (FetchContent,
+  Meson wraps, GN fetch rules, Make download recipes). Dependencies are
+  resolved by tibs and passed to the backend as source trees on disk.
 
 The layout docs are in [`tibs/`](tibs/README.md) (CLI),
 [`project/`](project/README.md) (manifest, scaffolding, build driver) and
@@ -208,10 +256,13 @@ cmake -S . -B build -G Ninja && cmake --build build
 
 Two caveats:
 
-- deps declared `system`/`conan`/`vcpkg` stay plain `find_package`, so those
-  consumers just need the package installed (or on `CMAKE_PREFIX_PATH`) — the
-  normal CMake workflow, no tibs involved.
-- cache-backed (non-vendored) git deps are written into the prelude with
-  absolute cache paths, so committing the generated files only travels
-  portably after `tibs vendor` (or with `system`-style deps). `tibs.lock` alone
-  is always safe to commit — it pins versions but requires tibs to re-resolve.
+- deps declared `system` — plus `conan`/`vcpkg` deps that were *not* found in
+  the native cache — emit plain `find_package`, so those consumers just need
+  the package installed (or on `CMAKE_PREFIX_PATH`): the normal CMake
+  workflow, no tibs involved.
+- cache-backed paths are machine-specific: non-vendored git deps use the
+  tibs cache, and conan/vcpkg deps detected in a native cache use that tool's
+  cache folder — both are written into the prelude with absolute paths. So
+  committing the generated files only travels portably after `tibs vendor`
+  (or with `system`-style deps). `tibs.lock` alone is always safe to commit —
+  it pins versions but requires tibs to re-resolve.

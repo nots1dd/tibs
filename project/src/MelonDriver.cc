@@ -4,6 +4,8 @@
 #include <sstream>
 
 #include <Melon/Backend/Backends/CMakeBackend.hpp>
+#include <Melon/Backend/BackendGraph.hpp>
+#include <Melon/Backend/BackendTarget.hpp>
 #include <Melon/CLI/DiagnosticReporter.hpp>
 #include <Melon/CLI/FrontendPipeline.hpp>
 #include <Melon/Diagnostics/DiagnosticRenderOptions.hpp>
@@ -14,7 +16,8 @@
 namespace Tibs::Project
 {
 
-auto MelonDriver::transpile_cmake(const std::filesystem::path& melon_file) -> std::string
+auto MelonDriver::transpile_cmake(const std::filesystem::path& melon_file,
+                                  const TranspileDefaults& defaults) -> std::string
 {
   Melon::DiagnosticRenderOptions options;
   options.color = Console::colors_enabled();
@@ -46,6 +49,22 @@ auto MelonDriver::transpile_cmake(const std::filesystem::path& melon_file) -> st
     if (!result.success || summary.had_errors)
     {
       throw TibsError("melon: failed to analyse '" + melon_file.string() + "'");
+    }
+  }
+
+  //
+  // Manifest defaults: a target that does not declare cpp_std in build.melon
+  // inherits the manifest's cpp_standard. An explicit cpp_std always wins —
+  // build.melon is user-owned and authoritative where it speaks.
+  //
+  if (defaults.cpp_standard.has_value())
+  {
+    for (auto* target : result.backend_graph.targets)
+    {
+      if (!target->cxx_standard.has_value())
+      {
+        target->cxx_standard = defaults.cpp_standard;
+      }
     }
   }
 

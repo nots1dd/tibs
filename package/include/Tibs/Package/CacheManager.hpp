@@ -74,6 +74,13 @@ public:
   [[nodiscard]] static auto find_by_name(const std::string& name) -> std::optional<CacheEntry>;
 
   //
+  // Find a cached package without deleting it, matched by dependency name,
+  // slug, or a commit prefix. Used by `tibs cache remove` to discover matches
+  // before deciding what to delete.
+  //
+  [[nodiscard]] static auto find(const std::string& query) -> std::optional<CacheEntry>;
+
+  //
   // Delete one cached package, matched by dependency name, slug, or a commit
   // prefix. Returns what was freed, or nullopt when nothing matched.
   //
@@ -88,6 +95,13 @@ public:
   // Human-readable byte size, e.g. "12.3 MiB". Shared with the CLI.
   //
   [[nodiscard]] static auto human_size(std::uintmax_t bytes) -> std::string;
+
+  //
+  // Recursive on-disk byte count for a directory. Tolerant of races and
+  // permission errors; a best-effort size is better than throwing from an
+  // inventory command. Shared with the native-cache listings (conan/vcpkg).
+  //
+  [[nodiscard]] static auto directory_size(const std::filesystem::path& path) -> std::uintmax_t;
 };
 
 } // namespace Tibs::Package

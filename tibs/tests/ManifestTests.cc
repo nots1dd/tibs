@@ -3,10 +3,15 @@
 #include <filesystem>
 #include <fstream>
 
+#include <unistd.h>
+
 #include <Tibs/Project/Manifest.hpp>
+#include <Tibs/Project/MelonDriver.hpp>
 
 using Tibs::Package::SourceKind;
 using Tibs::Project::Manifest;
+using Tibs::Project::MelonDriver;
+using Tibs::Project::TranspileDefaults;
 
 namespace
 {
@@ -94,4 +99,55 @@ TEST_CASE("a git dependency with both tag and branch is rejected", "[manifest]")
   CHECK_THROWS(Manifest::load(path));
 
   std::filesystem::remove(path);
+}
+
+TEST_CASE("manifest cpp_standard fills targets that don't declare cpp_std", "[melondriver]")
+{
+  const auto dir = std::filesystem::temp_directory_path() /
+                   ("tibs_melondriver_" + std::to_string(::getpid()));
+  std::filesystem::create_directories(dir);
+
+  const auto base = dir / "build.melon";
+
+  {
+    std::ofstream stream(base);
+    stream << "project \"demo\" {\n  executable \"demo\" {\n"
+              "    sources [\"main.cpp\"]\n  }\n}\n";
+  }
+
+  // The pipeline validates that sources exist (G003).
+  std::ofstream(dir / "main.cpp") << "int main() {}\n";
+
+  // Without a cpp_std declaration, the manifest default lands on the target.
+  CHECK(MelonDriver::transpile_cmake(base, {.cpp_standard = 23}).find("CXX_STANDARD 23") !=
+        std::string::npos);
+
+  // No default means no standard is emitted at all.
+  CHECK(MelonDriver::transpile_cmake(base).find("CXX_STANDARD") == std::string::npos);
+
+  std::filesystem::remove_all(dir);
+}
+
+TEST_CASE("an explicit cpp_std in build.melon wins over the manifest default", "[melondriver]")
+{
+  const auto dir = std::filesystem::temp_directory_path() /
+                   ("tibs_melondriver_override_" + std::to_string(::getpid()));
+  std::filesystem::create_directories(dir);
+
+  const auto base = dir / "build.melon";
+
+  {
+    std::ofstream stream(base);
+    stream << "project \"demo\" {\n  cpp_std 20\n\n  executable \"demo\" {\n"
+              "    sources [\"main.cpp\"]\n  }\n}\n";
+  }
+
+  std::ofstream(dir / "main.cpp") << "int main() {}\n";
+
+  CHECK(MelonDriver::transpile_cmake(base, {.cpp_standard = 23}).find("CXX_STANDARD 20") !=
+        std::string::npos);
+  CHECK(MelonDriver::transpile_cmake(base, {.cpp_standard = 23}).find("CXX_STANDARD 23") ==
+        std::string::npos);
+
+  std::filesystem::remove_all(dir);
 }

@@ -1,6 +1,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <filesystem>
+#include <fstream>
 #include <string>
 #include <vector>
 
@@ -88,6 +89,70 @@ TEST_CASE("paths inside the project root are emitted relative", "[prelude]")
   // Paths outside the root keep their absolute form.
   CHECK(DependencyPrelude::generate({vendored}, "/other").find("add_subdirectory(\"/proj/deps/fmt\"")
         != std::string::npos);
+}
+
+TEST_CASE("a conan dep found in the native cache becomes an interface target", "[prelude]")
+{
+  namespace fs = std::filesystem;
+
+  // Fake a conan package folder: include/ + lib/.
+  const auto folder = fs::temp_directory_path() /
+                      ("tibs_conan_pkg_" + std::to_string(::getpid()));
+  fs::create_directories(folder / "include");
+  fs::create_directories(folder / "lib");
+  std::ofstream(folder / "include" / "zlib.h") << "// zlib\n";
+  std::ofstream(folder / "lib" / "libz.a") << "fake archive\n";
+
+  ResolvedDependency dep;
+  dep.name        = "zlib";
+  dep.kind        = SourceKind::Conan;
+  dep.source_path = folder;
+  dep.link_target = "zlib"; // the resolver's default
+
+  const auto text = DependencyPrelude::generate({dep});
+
+  CHECK(text.find("INTERFACE") != std::string::npos);
+  CHECK(text.find((folder / "include").generic_string()) != std::string::npos);
+  CHECK(text.find((folder / "lib" / "libz.a").generic_string()) != std::string::npos);
+  CHECK(text.find("ALIAS zlib") != std::string::npos); // default link target
+
+  fs::remove_all(folder);
+}
+
+TEST_CASE("a vcpkg dep links only libraries matching the port name", "[prelude]")
+{
+  namespace fs = std::filesystem;
+
+  // Fake a vcpkg triplet root shared by several ports.
+  const auto folder = fs::temp_directory_path() /
+                      ("tibs_vcpkg_pkg_" + std::to_string(::getpid()));
+  fs::create_directories(folder / "include");
+  fs::create_directories(folder / "lib");
+  std::ofstream(folder / "lib" / "libz.a") << "zlib archive\n";
+  std::ofstream(folder / "lib" / "libfoo.a") << "other port\n";
+
+  ResolvedDependency dep;
+  dep.name        = "zlib";
+  dep.kind        = SourceKind::Vcpkg;
+  dep.source_path = folder;
+
+  const auto text = DependencyPrelude::generate({dep});
+
+  CHECK(text.find((folder / "lib" / "libz.a").generic_string()) != std::string::npos);
+  CHECK(text.find("libfoo.a") == std::string::npos); // another port's lib is not linked
+
+  fs::remove_all(folder);
+}
+
+TEST_CASE("a conan dep missing from the native cache falls back to find_package", "[prelude]")
+{
+  ResolvedDependency dep;
+  dep.name = "zlib";
+  dep.kind = SourceKind::Conan;
+
+  const auto text = DependencyPrelude::generate({dep});
+
+  CHECK(text.find("find_package(zlib REQUIRED)") != std::string::npos);
 }
 
 TEST_CASE("lockfile is sorted by name for stable diffs", "[lockfile]")

@@ -6,6 +6,8 @@
 #include <vector>
 
 #include <Tibs/Error.hpp>
+#include <Tibs/Package/ConanSource.hpp>
+#include <Tibs/Package/VcpkgSource.hpp>
 
 namespace Tibs::Package
 {
@@ -98,13 +100,15 @@ auto emit_include_dirs(std::ostream& out, const std::vector<std::filesystem::pat
 }
 
 //
-// A header-only dependency exposes itself through an INTERFACE target so it can
-// also be linked explicitly. If the desired link name is namespaced (foo::bar),
-// CMake forbids it as a real target name, so we create a concrete target and an
-// ALIAS.
+// Emit a dependency as an INTERFACE target: the include dirs detected from its
+// source tree, an optional set of libraries to link, and an ALIAS under the
+// dep's link name when it differs from the concrete target. Shared by the
+// header-only source deps (no libraries) and the native-cache packages
+// (conan/vcpkg), whose shapes are identical apart from the library list.
 //
-auto emit_header_only(std::ostream& out, const ResolvedDependency& dep,
-                      const std::filesystem::path& root) -> void
+auto emit_interface_target(std::ostream& out, const ResolvedDependency& dep,
+                           const std::filesystem::path& root,
+                           const std::vector<std::filesystem::path>& libraries) -> void
 {
   const auto concrete = dep.name + "_tibs_iface";
 
@@ -116,10 +120,46 @@ auto emit_header_only(std::ostream& out, const ResolvedDependency& dep,
         << quote(display_path(dir, root)) << ")\n";
   }
 
+  for (const auto& library : libraries)
+  {
+    out << "target_link_libraries(" << concrete << " INTERFACE "
+        << quote(display_path(library, root)) << ")\n";
+  }
+
   if (!dep.link_target.empty() && dep.link_target != concrete)
   {
     out << "add_library(" << dep.link_target << " ALIAS " << concrete << ")\n";
   }
+}
+
+//
+// A header-only dependency exposes itself through an INTERFACE target so it can
+// also be linked explicitly.
+//
+auto emit_header_only(std::ostream& out, const ResolvedDependency& dep,
+                      const std::filesystem::path& root) -> void
+{
+  emit_interface_target(out, dep, root, {});
+}
+
+//
+// A package found in the conan cache or a vcpkg installed tree: exposed as an
+// INTERFACE target carrying the package's include dirs and libraries, so the
+// consumer links it like any other dependency (and can #include its headers).
+//
+auto emit_native_package(std::ostream& out, const ResolvedDependency& dep,
+                         const std::filesystem::path& root) -> void
+{
+  //
+  // For conan the package folder is private (all its libraries belong to the
+  // package); for vcpkg the triplet lib/ is shared, so only libraries matching
+  // the port name are linked.
+  //
+  const auto libraries = dep.kind == SourceKind::Conan
+                           ? ConanSource::detect_libraries(dep.source_path)
+                           : VcpkgSource::detect_libraries(dep.source_path, dep.name);
+
+  emit_interface_target(out, dep, root, libraries);
 }
 
 auto emit_one(std::ostream& out, const ResolvedDependency& dep,
@@ -175,19 +215,21 @@ auto emit_one(std::ostream& out, const ResolvedDependency& dep,
     case SourceKind::Conan:
     case SourceKind::Vcpkg:
       //
-      // A tibs-cached copy (if any) still wins; otherwise install is delegated
-      // to the native tool and the package is surfaced via find_package
-      // (CMAKE_PREFIX_PATH / toolchain wiring is the next bridge increment).
+      // The resolver probes the native package manager's local cache for
+      // explicitly-declared conan/vcpkg deps. A found package (source_path set)
+      // is wired straight from that cache; only a miss falls back to
+      // find_package (which assumes the package is on CMAKE_PREFIX_PATH, e.g.
+      // after a conan install or a vcpkg toolchain).
       //
-      if (!dep.source_path.empty() && dep.is_cmake_project)
+      if (!dep.source_path.empty())
       {
-        out << "# preferring .tibs cache over " << to_string(dep.kind) << "\n";
-        add_subdirectory();
+        emit_native_package(out, dep, root);
         expose_headers = true;
       }
       else
       {
-        out << "# resolved via " << to_string(dep.kind) << " (" << dep.source_url << ")\n";
+        out << "# resolved via " << to_string(dep.kind) << " (" << dep.source_url
+            << ") — not in the local cache, using find_package\n";
         out << "find_package(" << dep.name << " REQUIRED)\n";
       }
       break;

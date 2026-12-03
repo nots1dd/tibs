@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <array>
-#include <cmath>
 #include <ctime>
 #include <fstream>
 #include <sstream>
@@ -23,41 +22,6 @@ namespace
 namespace fs = std::filesystem;
 
 auto now_epoch() -> std::int64_t { return static_cast<std::int64_t>(std::time(nullptr)); }
-
-//
-// Recursive on-disk byte count for a checkout. Tolerant of races/permission
-// errors — a dependency directory under our control rarely hits these, and a
-// best-effort size is better than throwing from an inventory command.
-//
-auto directory_size(const fs::path& path) -> std::uintmax_t
-{
-  std::error_code ec;
-
-  if (!fs::exists(path, ec))
-  {
-    return 0;
-  }
-
-  if (fs::is_regular_file(path, ec))
-  {
-    return fs::file_size(path, ec);
-  }
-
-  std::uintmax_t total = 0;
-
-  for (auto it = fs::recursive_directory_iterator(path, fs::directory_options::skip_permission_denied,
-                                                  ec);
-       !ec && it != fs::recursive_directory_iterator(); it.increment(ec))
-  {
-    std::error_code fec;
-    if (it->is_regular_file(fec))
-    {
-      total += it->file_size(fec);
-    }
-  }
-
-  return total;
-}
 
 auto has_cmakelists(const fs::path& path) -> bool
 {
@@ -229,6 +193,41 @@ auto scan_disk() -> std::vector<fs::path>
 
 } // namespace
 
+//
+// Recursive on-disk byte count for a checkout. Tolerant of races/permission
+// errors — a dependency directory under our control rarely hits these, and a
+// best-effort size is better than throwing from an inventory command.
+//
+auto CacheManager::directory_size(const fs::path& path) -> std::uintmax_t
+{
+  std::error_code ec;
+
+  if (!fs::exists(path, ec))
+  {
+    return 0;
+  }
+
+  if (fs::is_regular_file(path, ec))
+  {
+    return fs::file_size(path, ec);
+  }
+
+  std::uintmax_t total = 0;
+
+  for (auto it = fs::recursive_directory_iterator(path, fs::directory_options::skip_permission_denied,
+                                                  ec);
+       !ec && it != fs::recursive_directory_iterator(); it.increment(ec))
+  {
+    std::error_code fec;
+    if (it->is_regular_file(fec))
+    {
+      total += it->file_size(fec);
+    }
+  }
+
+  return total;
+}
+
 auto CacheManager::entries() -> std::vector<CacheEntry>
 {
   auto indexed = load_index();
@@ -368,7 +367,7 @@ auto CacheManager::find_by_name(const std::string& name) -> std::optional<CacheE
   return best;
 }
 
-auto CacheManager::remove(const std::string& query) -> std::optional<CacheRemoval>
+auto CacheManager::find(const std::string& query) -> std::optional<CacheEntry>
 {
   const auto all = entries();
 
@@ -380,18 +379,27 @@ auto CacheManager::remove(const std::string& query) -> std::optional<CacheRemova
 
   const auto hit = std::find_if(all.begin(), all.end(), matches);
 
-  if (hit == all.end())
+  return hit == all.end() ? std::nullopt : std::optional<CacheEntry>(*hit);
+}
+
+auto CacheManager::remove(const std::string& query) -> std::optional<CacheRemoval>
+{
+  const auto found = find(query);
+
+  if (!found.has_value())
   {
     return std::nullopt;
   }
 
-  CacheRemoval removal{.name = hit->name, .freed = hit->size};
+  const auto hit = *found;
+
+  CacheRemoval removal{.name = hit.name, .freed = hit.size};
 
   std::error_code ec;
-  fs::remove_all(hit->path, ec);
+  fs::remove_all(hit.path, ec);
 
   // Drop the now-empty repo (slug) directory if this was its last checkout.
-  if (const auto parent = hit->path.parent_path(); fs::is_directory(parent, ec) &&
+  if (const auto parent = hit.path.parent_path(); fs::is_directory(parent, ec) &&
                                                    fs::is_empty(parent, ec))
   {
     fs::remove(parent, ec);
@@ -399,7 +407,7 @@ auto CacheManager::remove(const std::string& query) -> std::optional<CacheRemova
 
   // Rewrite the index without the removed entry.
   auto index = load_index();
-  const auto key = hit->path.generic_string();
+  const auto key = hit.path.generic_string();
   std::erase_if(index, [&](const auto& entry) { return entry.path.generic_string() == key; });
   save_index(index);
 

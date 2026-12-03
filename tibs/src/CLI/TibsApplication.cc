@@ -15,10 +15,12 @@
 #include <Tibs/Error.hpp>
 #include <Tibs/Package/Cache.hpp>
 #include <Tibs/Package/CacheManager.hpp>
+#include <Tibs/Package/ConanSource.hpp>
 #include <Tibs/Package/DependencySource.hpp>
 #include <Tibs/Package/GitSource.hpp>
 #include <Tibs/Package/Lockfile.hpp>
 #include <Tibs/Package/Resolver.hpp>
+#include <Tibs/Package/VcpkgSource.hpp>
 #include <Tibs/Package/Vendor.hpp>
 #include <Tibs/Project/BuildDriver.hpp>
 #include <Tibs/Project/Doctor.hpp>
@@ -124,9 +126,11 @@ auto confirm(const std::string& prompt) -> bool
 }
 
 //
-// Render `tibs cache list`: one block per cached package showing version, size,
-// location and usage, followed by a totals footer. Writes to stdout (it is data
-// the user may pipe), colouring labels via the shared Console palette.
+// Render `tibs cache list`: the tibs cache first (one block per package with
+// version, size, location and usage), then a section per native package
+// manager found on the system (conan cache, vcpkg installed trees) with their
+// own statistics. Writes to stdout (it is data the user may pipe), colouring
+// labels via the shared Console palette.
 //
 auto print_cache_list() -> void
 {
@@ -139,7 +143,6 @@ auto print_cache_list() -> void
   if (entries.empty())
   {
     std::cout << "  (cache is empty)\n";
-    return;
   }
 
   const auto label = [](std::string_view text) { return Console::dim(text); };
@@ -184,8 +187,63 @@ auto print_cache_list() -> void
     std::cout << "    " << label("path     ") << entry.path.string() << "\n\n";
   }
 
-  std::cout << "  " << entries.size() << (entries.size() == 1 ? " package · " : " packages · ")
-            << CacheManager::human_size(total) << " total\n";
+  if (!entries.empty())
+  {
+    std::cout << "  " << entries.size() << (entries.size() == 1 ? " package · " : " packages · ")
+              << CacheManager::human_size(total) << " total\n";
+  }
+
+  //
+  // Native package-manager caches: the same listing shape as the tibs cache,
+  // one section per tool found on the system.
+  //
+  const auto print_native = [&label](const std::vector<Package::NativeCacheEntry>& native)
+  {
+    if (native.empty())
+    {
+      std::cout << "  (cache is empty)\n";
+      return;
+    }
+
+    std::uintmax_t native_total = 0;
+
+    for (const auto& entry : native)
+    {
+      native_total += entry.size;
+
+      std::cout << "  " << Console::paint(Melon::ANSI::Cyan, entry.name) << "  "
+                << label(entry.version.empty() ? std::string{"-"} : entry.version) << '\n';
+      std::cout << "    " << label("size     ") << CacheManager::human_size(entry.size) << '\n';
+      std::cout << "    " << label("path     ") << entry.path.string() << "\n\n";
+    }
+
+    std::cout << "  " << native.size() << (native.size() == 1 ? " package · " : " packages · ")
+              << CacheManager::human_size(native_total) << " total\n";
+  };
+
+  std::cout << '\n';
+
+  if (Package::ConanSource::available())
+  {
+    std::cout << Console::dim("conan cache: ") << Package::ConanSource::home().string() << "\n\n";
+    print_native(Package::ConanSource::entries());
+  }
+  else
+  {
+    std::cout << "  " << label("conan: not installed") << '\n';
+  }
+
+  std::cout << '\n';
+
+  if (Package::VcpkgSource::available())
+  {
+    std::cout << Console::dim("vcpkg installed trees") << "  " << label("(per-port sizes are best-effort)") << "\n\n";
+    print_native(Package::VcpkgSource::entries());
+  }
+  else
+  {
+    std::cout << "  " << label("vcpkg: not installed") << '\n';
+  }
 }
 
 } // namespace
@@ -368,12 +426,61 @@ auto TibsApplication::run(int argc, char** argv) -> int
       auto       manifest  = Manifest::load(workspace.manifest_path);
       const auto spec      = build_spec(add_args);
 
+      //
+      // conan/vcpkg deps are validated up front: the native tool must be
+      // installed (the dep kind is a promise about where the package comes
+      // from), and a package missing from its cache is installed right away.
+      // Any failure aborts the add before tibs.toml is touched.
+      //
+      if (spec.kind == Package::SourceKind::Conan || spec.kind == Package::SourceKind::Vcpkg)
+      {
+        const bool conan = spec.kind == Package::SourceKind::Conan;
+        const auto label = std::string(conan ? "conan" : "vcpkg");
+
+        const auto available = conan ? Package::ConanSource::available()
+                                     : Package::VcpkgSource::available();
+
+        if (!available)
+        {
+          throw TibsError(label + " is not installed on this system; cannot add '" + spec.name +
+                          "' as a " + label + " dependency");
+        }
+
+        const auto cached = conan ? Package::ConanSource::find(spec.package_ref).has_value()
+                                  : Package::VcpkgSource::find(spec.package_ref).has_value();
+
+        if (!cached)
+        {
+          const auto installed = conan ? Package::ConanSource::install(spec.package_ref)
+                                       : Package::VcpkgSource::install(spec.package_ref);
+
+          if (!installed)
+          {
+            throw TibsError("failed to install '" + spec.package_ref + "' via " + label);
+          }
+        }
+      }
+
       std::erase_if(manifest.dependencies,
                     [&](const auto& dependency) { return dependency.name == spec.name; });
       manifest.dependencies.push_back(spec);
+
+      //
+      // Resolve (and pin) before saving: unchanged deps reuse their locked
+      // pins, so this skips the network for them. A resolution failure aborts
+      // the add — tibs.toml and the dep list stay exactly as they were.
+      //
+      const auto locked = Package::Lockfile::read(workspace.lockfile_path);
+      const auto resolved =
+        Package::Resolver::resolve(manifest.dependencies, workspace.root, locked);
+
       manifest.save(workspace.manifest_path);
+      Package::Lockfile::write(workspace.lockfile_path, resolved);
 
       Console::status("Added", spec.name + " (" + std::string(Package::to_string(spec.kind)) + ")");
+      Console::status("Locked", std::to_string(resolved.size()) +
+                                  (resolved.size() == 1 ? " package" : " packages") +
+                                  " → tibs.lock");
     });
 
   auto* cmd_remove = app.add_subcommand("remove", "Remove a dependency from tibs.toml");
@@ -492,20 +599,176 @@ auto TibsApplication::run(int argc, char** argv) -> int
 
   auto*       cache_remove = cmd_cache->add_subcommand("remove", "Delete a cached package");
   std::string cache_remove_query;
+  bool        cache_remove_global = false;
   cache_remove->add_option("package", cache_remove_query, "Package name, slug or commit prefix")
     ->required();
+  cache_remove->add_flag(
+    "--global", cache_remove_global,
+    "Remove from every cache that has the package (default: ask which when found in multiple)");
   cache_remove->callback(
     [&]
     {
-      const auto removed = Package::CacheManager::remove(cache_remove_query);
-
-      if (!removed.has_value())
+      //
+      // A matched cache source: where the package was found and a
+      // human-readable summary for the selection prompt.
+      //
+      struct CacheMatch
       {
-        throw TibsError("no cached package matching '" + cache_remove_query + "'");
+        std::string    source; // "tibs" | "conan" | "vcpkg"
+        std::string    detail;
+        std::uintmax_t size = 0;
+      };
+
+      std::vector<CacheMatch> matches;
+
+      //
+      // Discover matches across every cache BEFORE deleting anything, so the
+      // selective prompt can offer a choice instead of silently picking one.
+      //
+      if (const auto tibs_hit = Package::CacheManager::find(cache_remove_query))
+      {
+        matches.push_back({.source = "tibs",
+                           .detail = tibs_hit->name + " (" +
+                                     Package::CacheManager::human_size(tibs_hit->size) + ")",
+                           .size   = tibs_hit->size});
       }
 
-      Console::status("Removed", removed->name + " (" +
-                                   Package::CacheManager::human_size(removed->freed) + " freed)");
+      std::uintmax_t conan_size = 0;
+      std::size_t    conan_refs = 0;
+
+      if (Package::ConanSource::available())
+      {
+        for (const auto& entry : Package::ConanSource::entries())
+        {
+          if (entry.name == cache_remove_query ||
+              entry.name + "/" + entry.version == cache_remove_query)
+          {
+            conan_size += entry.size;
+            ++conan_refs;
+          }
+        }
+
+        if (conan_refs > 0)
+        {
+          matches.push_back(
+            {.source = "conan",
+             .detail = std::to_string(conan_refs) + (conan_refs == 1 ? " ref (" : " refs (") +
+                       Package::CacheManager::human_size(conan_size) + ")",
+             .size   = conan_size});
+        }
+      }
+
+      std::uintmax_t vcpkg_size = 0;
+
+      if (Package::VcpkgSource::available())
+      {
+        for (const auto& entry : Package::VcpkgSource::entries())
+        {
+          if (entry.name == cache_remove_query)
+          {
+            vcpkg_size += entry.size;
+          }
+        }
+
+        if (vcpkg_size > 0)
+        {
+          matches.push_back({.source = "vcpkg",
+                             .detail = Package::CacheManager::human_size(vcpkg_size),
+                             .size   = vcpkg_size});
+        }
+      }
+
+      if (matches.empty())
+      {
+        throw TibsError("no cached package matching '" + cache_remove_query + "' in any cache");
+      }
+
+      //
+      // Selective mode: when the package lives in more than one cache, ask
+      // which to delete from. --global (or answering 'a') removes from all.
+      //
+      auto targets = matches;
+
+      if (matches.size() > 1 && !cache_remove_global)
+      {
+        std::cerr << "  " << Console::dim("'" + cache_remove_query +
+                                          "' found in multiple caches:")
+                  << '\n';
+
+        for (std::size_t i = 0; i < matches.size(); ++i)
+        {
+          std::cerr << "    " << i + 1 << ") " << Console::paint(Melon::ANSI::Cyan,
+                                                                 matches[i].source)
+                    << "  " << Console::dim(matches[i].detail) << '\n';
+        }
+
+        std::cerr << "  remove from which? [1-" << matches.size() << ", 'a' for all] ";
+
+        std::string answer;
+        std::getline(std::cin, answer);
+
+        if (answer != "a" && answer != "all")
+        {
+          //
+          // EOF (non-interactive) or an invalid choice aborts without deleting
+          // anything — the safe default for a destructive operation.
+          //
+          std::size_t choice = 0;
+
+          try
+          {
+            choice = answer.empty() ? 0 : std::stoul(answer);
+          }
+          catch (...)
+          {
+            choice = 0;
+          }
+
+          if (choice < 1 || choice > matches.size())
+          {
+            Console::info("aborted (use --global to remove from every cache)");
+
+            return;
+          }
+
+          targets = {matches[choice - 1]};
+        }
+      }
+
+      for (const auto& target : targets)
+      {
+        if (target.source == "tibs")
+        {
+          const auto removed = Package::CacheManager::remove(cache_remove_query);
+
+          Console::status("Removed", removed->name + " from the tibs cache (" +
+                                       Package::CacheManager::human_size(removed->freed) +
+                                       " freed)");
+        }
+        else if (target.source == "conan")
+        {
+          if (!Package::ConanSource::remove(cache_remove_query))
+          {
+            throw TibsError("failed to remove '" + cache_remove_query + "' from the conan cache");
+          }
+
+          Console::status("Removed", cache_remove_query + " from the conan cache (" +
+                                       Package::CacheManager::human_size(target.size) +
+                                       " freed)");
+        }
+        else
+        {
+          if (!Package::VcpkgSource::remove(cache_remove_query))
+          {
+            throw TibsError("failed to remove '" + cache_remove_query +
+                            "' from the vcpkg installed tree");
+          }
+
+          Console::status("Removed", cache_remove_query + " from the vcpkg installed tree (" +
+                                       Package::CacheManager::human_size(target.size) +
+                                       " freed)");
+        }
+      }
     });
 
   auto* cache_clean = cmd_cache->add_subcommand("clean", "Delete every cached package");

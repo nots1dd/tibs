@@ -10,8 +10,10 @@
 #include <Tibs/Error.hpp>
 #include <Tibs/Package/Cache.hpp>
 #include <Tibs/Package/CacheManager.hpp>
+#include <Tibs/Package/ConanSource.hpp>
 #include <Tibs/Package/GitSource.hpp>
 #include <Tibs/Package/ManifestDeps.hpp>
+#include <Tibs/Package/VcpkgSource.hpp>
 
 namespace Tibs::Package
 {
@@ -132,8 +134,35 @@ auto resolve_one(const DependencySpec& spec, const std::filesystem::path& base_d
       break;
 
     case SourceKind::Conan:
-    case SourceKind::Vcpkg:
+      //
+      // Explicitly declared as a conan dep: probe the local conan cache first.
+      // When the package is already there, its package folder is wired straight
+      // into the build (no conan install step); otherwise the prelude falls
+      // back to find_package.
+      //
       dep.source_url = spec.package_ref;
+
+      if (const auto folder = ConanSource::find(spec.package_ref))
+      {
+        dep.source_path = *folder;
+
+        Console::status("Found", spec.name + " in the conan cache", Melon::ANSI::Cyan);
+      }
+      break;
+
+    case SourceKind::Vcpkg:
+      //
+      // Same for vcpkg: an already-installed port is used from the vcpkg
+      // installed tree when it can be located.
+      //
+      dep.source_url = spec.package_ref;
+
+      if (const auto folder = VcpkgSource::find(spec.package_ref))
+      {
+        dep.source_path = *folder;
+
+        Console::status("Found", spec.name + " in the vcpkg installed tree", Melon::ANSI::Cyan);
+      }
       break;
   }
 

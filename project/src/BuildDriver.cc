@@ -265,7 +265,8 @@ auto BuildDriver::build(const Workspace& workspace, const Manifest& manifest,
   Console::status("Transpiling", manifest.project.build_file + " → CMakeLists.txt",
                   Melon::ANSI::Cyan);
 
-  auto cmake_text = MelonDriver::transpile_cmake(melon_file);
+  auto cmake_text = MelonDriver::transpile_cmake(
+    melon_file, {.cpp_standard = manifest.project.cpp_standard});
 
   if (has_dependencies)
   {

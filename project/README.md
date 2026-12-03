@@ -23,7 +23,12 @@ fmt = { git = "https://github.com/fmtlib/fmt", tag = "10.2.1", link = "fmt::fmt"
 
 `tibs.toml` carries metadata + dependencies; `build.melon` (owned and edited by
 you) describes the actual build targets in the melon DSL. External dependencies
-are linked from `build.melon` via `link [ "fmt::fmt" ]`.
+are linked from `build.melon` via `deps [ "fmt::fmt" ]`.
+
+`cpp_standard` in the manifest is the default C++ standard, applied to every
+target that does not declare `cpp_std` itself in `build.melon` (an explicit
+`cpp_std` wins). Changing it in `tibs.toml` and rebuilding is enough — the
+generated `CMakeLists.txt` picks it up.
 
 ## Lifecycle commands
 

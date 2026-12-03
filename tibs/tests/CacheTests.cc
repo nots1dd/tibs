@@ -57,6 +57,11 @@ TEST_CASE("cache records, lists, finds, prefers and removes a package", "[cache]
   CHECK(found->is_cmake_project);
   CHECK_FALSE(CacheManager::find_by_name("missing").has_value());
 
+  // non-destructive lookup by name and by commit prefix.
+  REQUIRE(CacheManager::find("foo").has_value());
+  REQUIRE(CacheManager::find("deadbe").has_value());
+  CHECK_FALSE(CacheManager::find("missing").has_value());
+
   const auto removed = CacheManager::remove("foo");
   REQUIRE(removed.has_value());
   CHECK(removed->name == "foo");

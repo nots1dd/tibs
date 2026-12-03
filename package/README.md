@@ -32,11 +32,11 @@ tibs.toml [dependencies]
 | **git**    | `{ git = "URL", tag = "v1", link = "fmt::fmt" }` (or `branch` / `rev`) | fetched to the cache at the exact commit → `add_subdirectory` (or an `INTERFACE` target if header-only) |
 | **path**   | `{ path = "../mylib" }` | canonicalised → `add_subdirectory` of the local tree |
 | **system** | `{ system = true }` | `find_package(<name> REQUIRED)` |
-| **conan**  | `{ conan = "boost/1.84.0" }` | `find_package(<name> REQUIRED)` *(bridge — see below)* |
-| **vcpkg**  | `{ vcpkg = "zlib" }` | `find_package(<name> REQUIRED)` *(bridge — see below)* |
+| **conan**  | `{ conan = "boost/1.84.0" }` | local conan cache → INTERFACE target, else `find_package(<name> REQUIRED)` *(bridge — see below)* |
+| **vcpkg**  | `{ vcpkg = "zlib" }` | vcpkg installed tree → INTERFACE target, else `find_package(<name> REQUIRED)` *(bridge — see below)* |
 
 `link` overrides the CMake target name the project links against (defaults to
-the dependency name). Reference it from `build.melon` via `link [ "fmt::fmt" ]`.
+the dependency name). Reference it from `build.melon` via `deps [ "fmt::fmt" ]`.
 
 ### Header resolution
 
@@ -46,7 +46,7 @@ public header roots (`include/`, `single_include/`, `inc/`, else the repo root)
 and puts them on the project's include path via `include_directories(SYSTEM …)`.
 So after `tibs add ankerl --git …/unordered_dense.git`, `#include
 "ankerl/unordered_dense.h"` just works. (A dep that also needs *linking* — a
-compiled library — still requires `link [ "<target>" ]`; headers alone never do.)
+compiled library — still requires `deps [ "<target>" ]`; headers alone never do.)
 They are added as SYSTEM includes so third-party headers don't trip the
 project's own warning flags.
 
@@ -82,8 +82,8 @@ The global cache is a real, inspectable store, managed via `tibs cache`:
 
 | Command | Action |
 |---------|--------|
-| `tibs cache list` (`ls`) | list every cached package with its **version, commit, size, on-disk location, and usage** (which projects reference it) |
-| `tibs cache remove <pkg>` | delete one package (by name, slug, or commit prefix) and reclaim its space |
+| `tibs cache list` (`ls`) | list every cached package with its **version, commit, size, on-disk location, and usage** (which projects reference it) — followed by per-section statistics for the **conan cache** (each cached ref with its package folder and size) and the **vcpkg installed trees** (each port with a best-effort size) when those tools are installed |
+| `tibs cache remove <pkg> [--global]` | delete one package (by name, slug, or commit prefix) and reclaim its space — searches the tibs cache and the conan/vcpkg caches; when found in more than one cache it prompts for which to delete, while `--global` removes it from every cache (a non-interactive or invalid answer aborts safely) |
 | `tibs cache clean [--yes]` | delete the entire cache |
 | `tibs cache update [<pkg>]` | re-fetch a package's tag/branch to the latest commit (no-op for commit pins) |
 
@@ -115,10 +115,26 @@ no cached copy exists, it transparently falls back to `find_package`.
 
 ## Conan / vcpkg bridge
 
-The conan and vcpkg source kinds are parsed, locked and surfaced through
-`find_package`, assuming the package is discoverable on `CMAKE_PREFIX_PATH`.
-Driving `conan install` / `vcpkg install` automatically (and wiring the
-generated toolchain) is the next increment of the bridge.
+The conan and vcpkg source kinds are parsed, locked and wired through the
+native tool's *local* cache first, with `find_package` as the fallback:
+
+- **conan** (Conan 2.x): the resolver asks the local cache for the package
+  folder (`conan list` + `conan cache path`) and wires its `include/` + `lib/`
+  into an INTERFACE target. A bare name (`{ conan = "zlib" }`) resolves to the
+  newest cached version.
+- **vcpkg**: the resolver locates the installed tree via `$VCPKG_ROOT` or the
+  `vcpkg` executable on PATH (triplet from `$VCPKG_DEFAULT_TRIPLET` or a scan)
+  and wires its headers and the libraries matching the port name into an
+  INTERFACE target.
+- **cache miss with the tool present**: `tibs add` installs automatically
+  (`conan install --build=missing`, `vcpkg install`) and refreshes `tibs.lock`.
+- **tool absent or install failure**: `tibs add` aborts with an error and
+  leaves `tibs.toml` untouched — a dep is only ever written when it can
+  actually be resolved.
+- **cache miss on a hand-written manifest**: the prelude emits
+  `find_package(<name> REQUIRED)`, assuming the package is discoverable on
+  `CMAKE_PREFIX_PATH` (e.g. after a `conan install` or with the vcpkg
+  toolchain file).
 
 ## Layout
 
@@ -135,6 +151,11 @@ package/
 │       ├── Cache.hpp              $TIBS_HOME cache paths + index location
 │       ├── CacheManager.hpp       cache inventory: list/size/usage/remove/clean
 │       ├── GitSource.hpp          fetch + pin git deps
+│       ├── ConanSource.hpp        detect packages in the local conan cache
+│       ├── VcpkgSource.hpp        detect ports in the vcpkg installed tree
+│       ├── NativeCache.hpp        native-cache listing entry model
+│       ├── Strings.hpp            shared string helpers (trim)
+│       ├── LibraryScan.hpp        shared library-file scan for native caches
 │       ├── Resolver.hpp           transitive resolution, cycles, conflicts
 │       ├── Lockfile.hpp           tibs.lock (de)serialisation
 │       ├── Vendor.hpp             in-tree vendoring

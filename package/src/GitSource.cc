@@ -5,6 +5,7 @@
 
 #include <Tibs/Error.hpp>
 #include <Tibs/Package/Cache.hpp>
+#include <Tibs/Package/Strings.hpp>
 #include <Tibs/Process.hpp>
 
 namespace Tibs::Package
@@ -18,20 +19,6 @@ struct RemoteRef
   std::string commit; // first column of an ls-remote line
   std::string name;   // full ref name (second column)
 };
-
-auto trim(const std::string& text) -> std::string
-{
-  const auto begin = text.find_first_not_of(" \t\r\n");
-
-  if (begin == std::string::npos)
-  {
-    return {};
-  }
-
-  const auto end = text.find_last_not_of(" \t\r\n");
-
-  return text.substr(begin, end - begin + 1);
-}
 
 //
 // Resolve a tag/branch to its exact commit via the remote, without a local

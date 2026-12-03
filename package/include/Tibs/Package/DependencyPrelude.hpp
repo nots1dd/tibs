@@ -16,7 +16,9 @@ namespace Tibs::Package
 //
 //   - source deps with a CMakeLists.txt  -> add_subdirectory(<cache/path>)
 //   - header-only source deps            -> synthesised INTERFACE target
-//   - system / conan / vcpkg deps         -> find_package(<name> REQUIRED)
+//   - system / conan / vcpkg deps         -> find_package(<name> REQUIRED),
+//       or a native-cache INTERFACE target when the resolver found the package
+//       in the conan cache / vcpkg installed tree
 //
 // Paths pointing inside the project tree (vendored deps) are emitted relative
 // to the project root, so a committed prelude stays valid on other machines;
