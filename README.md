@@ -129,21 +129,21 @@ works right after `tibs add`.
 
 Resolution details to note:
 
-- **Pin once, reuse everywhere.** A git dep is pinned to an exact commit and
+- A git dep is pinned to an exact commit and
   fetched once into a shared, machine-wide cache (`~/.tibs`). From then on,
   *every* project that pins the same commit reuses the same checkout — no
   re-downloads, no per-project copies, no version drift between projects.
-- **`tibs.lock` is the receipt.** It records the exact pins so teammates and CI
+- `tibs.lock` records the exact pins so teammates and CI
   reproduce the same builds. Commit it. As long as your manifest doesn't
   change, tibs reuses the locked commits and never touches the network.
-- **Transitive deps just work.** If a dep has its own `tibs.toml`, its deps are
+- If a dep has its own `tibs.toml`, its deps are
   pulled in automatically. Two deps asking for conflicting versions of the same
   package — or a dependency cycle — is reported as an error, not silently
   resolved.
-- **Vendoring = offline builds.** `tibs vendor` copies source deps into
+- `tibs vendor` copies source deps into
   `deps/<name>`; from then on the project builds with zero network access. It's
   safe to re-run — already-vendored deps are kept as-is.
-- **Cached beats system-installed.** If you declare a dep as `system` but the
+- If you declare a dep as `system` but the
   same package is already in the tibs cache, the cached copy wins — your build
   uses the version you pinned, not whatever happens to be installed.
 
@@ -170,6 +170,7 @@ Today melon emits CMake and Ninja, and more backends are planned
 The layout docs are in [`tibs/`](tibs/README.md) (CLI),
 [`project/`](project/README.md) (manifest, scaffolding, build driver) and
 [`package/`](package/README.md) (resolver, cache, lockfile, vendoring).
+[`transpiler`](transpiler/README.md) (the melon transpiler and language)
 
 ### Adopting tibs in an existing project
 
