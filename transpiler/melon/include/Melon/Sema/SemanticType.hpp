@@ -14,6 +14,14 @@ enum class SemanticType
   Number,
   Identifier,
 
+  //
+  // per-element validation: the property accepts a heterogeneous mix and
+  // checks each element itself (used by `deps`, which mixes target /
+  // dependency identifiers with raw system-library strings).
+  //
+
+  Any,
+
   Array
 };
 

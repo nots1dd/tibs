@@ -1,6 +1,7 @@
 #pragma once
 
 #include <Melon/CLI/FrontendResult.hpp>
+#include <Melon/Eval/ConfigContext.hpp>
 
 namespace Melon
 {
@@ -16,14 +17,15 @@ public:
   static auto lex(const std::string& filepath) -> FrontendResult;
 
   //
-  // parser stage
+  // parser stage. Also discovers subdir statements and parses child files
+  // (recursively) into result.children.
   //
 
   [[nodiscard]]
   static auto parse(const std::string& filepath) -> FrontendResult;
 
   //
-  // semantic stage
+  // semantic stage — runs over the root unit and every subdir child.
   //
 
   [[nodiscard]]
@@ -33,28 +35,30 @@ public:
   static auto analyze_source(std::string filename, const std::string& source) -> FrontendResult;
 
   //
-  // graph stage
+  // configure + graph stage. The configure settings carry -D option
+  // overrides and host/compiler overrides.
   //
 
   [[nodiscard]]
-  static auto graph(FrontendResult result) -> FrontendResult;
+  static auto graph(FrontendResult result, const ConfigureSettings& settings = {}) -> FrontendResult;
 
   [[nodiscard]]
-  static auto graph_source(std::string filename, const std::string& source) -> FrontendResult;
+  static auto graph_source(std::string filename, const std::string& source,
+                           const ConfigureSettings& settings = {}) -> FrontendResult;
 
   //
   // backend stage. The `backend_name` selects which validation passes run
-  // (each backend has its own constraint set — see docs/Backends.md). The
-  // default matches the pre-Ninja behaviour callers relied on.
+  // (each backend has its own constraint set — see docs/Backends.md).
   //
 
   [[nodiscard]]
-  static auto backend(FrontendResult result, const std::string& backend_name = "cmake")
-    -> FrontendResult;
+  static auto backend(FrontendResult result, const std::string& backend_name = "cmake",
+                      const ConfigureSettings& settings = {}) -> FrontendResult;
 
   [[nodiscard]]
   static auto backend_source(std::string filename, const std::string& source,
-                             const std::string& backend_name = "cmake") -> FrontendResult;
+                             const std::string& backend_name = "cmake",
+                             const ConfigureSettings& settings = {}) -> FrontendResult;
 };
 
 } // namespace Melon

@@ -1,12 +1,17 @@
 #pragma once
 
+#include <functional>
 #include <memory>
 #include <vector>
 
 namespace Melon
 {
 
-class BuildTarget;
+//
+// owning arena for graph-level objects (targets, external dependencies,
+// generate rules). Type-erased storage so every graph node kind shares one
+// home; lifetimes bind to the context.
+//
 
 class GraphContext
 {
@@ -18,13 +23,13 @@ public:
 
     auto* ptr = node.get();
 
-    m_nodes.push_back(std::move(node));
+    m_nodes.emplace_back(node.release(), [](void* p) { delete static_cast<T*>(p); });
 
     return ptr;
   }
 
 private:
-  std::vector<std::unique_ptr<BuildTarget>> m_nodes;
+  std::vector<std::unique_ptr<void, std::function<void(void*)>>> m_nodes;
 };
 
 } // namespace Melon

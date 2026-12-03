@@ -41,6 +41,27 @@ auto identity(const ResolvedDependency& dep) -> std::string
 }
 
 //
+// Cheap identity of the declared spec itself, computable without any
+// resolution work (and, crucially, without network round-trips). Lets the walk
+// skip re-resolving a dependency when a diamond edge reaches it a second time
+// with the identical spec.
+//
+auto spec_key(const DependencySpec& spec) -> std::string
+{
+  switch (spec.kind)
+  {
+    case SourceKind::Git:
+      return "git|" + spec.git_url + "|" + spec.git_tag + "|" + spec.git_rev;
+    case SourceKind::Path: return "path|" + spec.path;
+    case SourceKind::System: return "system";
+    case SourceKind::Conan: return "conan|" + spec.package_ref;
+    case SourceKind::Vcpkg: return "vcpkg|" + spec.package_ref;
+  }
+
+  return {};
+}
+
+//
 // Resolve a single spec to a concrete dependency (fetch / canonicalise /
 // record). Does not recurse. `pinned_rev` (from the lockfile) is used as the
 // commit when the spec itself did not pin one, letting an unchanged git dep
@@ -216,6 +237,19 @@ private:
       throw TibsError("dependency cycle detected through '" + spec.name + "'");
     }
 
+    //
+    // Diamond fast-path: an identical spec was already fully resolved. Skip the
+    // whole resolution — including its git ls-remote network round-trip — which
+    // would otherwise repeat once per incoming edge.
+    //
+    const auto key = spec_key(spec);
+
+    if (const auto completed = m_completed.find(spec.name);
+        completed != m_completed.end() && completed->second.spec_key == key)
+    {
+      return;
+    }
+
     auto vendored = try_vendored(spec);
     auto resolved = vendored.has_value() ? std::move(*vendored)
                                          : resolve_one(spec, base_dir, pinned_rev_for(spec));
@@ -234,12 +268,12 @@ private:
 
     if (const auto existing = m_completed.find(spec.name); existing != m_completed.end())
     {
-      if (existing->second != identity(resolved))
+      if (existing->second.identity != identity(resolved))
       {
         throw TibsError("conflicting versions requested for dependency '" + spec.name + "'");
       }
 
-      return; // already resolved with a compatible pin
+      return; // different spec, same pin (e.g. two refs naming the same commit)
     }
 
     //
@@ -263,14 +297,24 @@ private:
       m_stack.erase(spec.name);
     }
 
-    m_completed.emplace(spec.name, identity(resolved));
+    m_completed.emplace(spec.name, CompletedPin{.spec_key = key, .identity = identity(resolved)});
     m_ordered.push_back(std::move(resolved));
   }
 
-  std::filesystem::path                        m_root;
-  std::vector<ResolvedDependency>              m_ordered;
-  std::unordered_map<std::string, std::string> m_completed; // name -> identity
-  std::set<std::string>                        m_stack;     // recursion stack
+  //
+  // A completed node's dual identity: the declared spec key (drives the diamond
+  // fast-path above) and the resolved identity (drives conflict detection).
+  //
+  struct CompletedPin
+  {
+    std::string spec_key;
+    std::string identity;
+  };
+
+  std::filesystem::path                         m_root;
+  std::vector<ResolvedDependency>               m_ordered;
+  std::unordered_map<std::string, CompletedPin> m_completed; // name -> pin
+  std::set<std::string>                         m_stack;     // recursion stack
   std::unordered_map<std::string, const ResolvedDependency*> m_locked; // name -> lock pin
 };
 

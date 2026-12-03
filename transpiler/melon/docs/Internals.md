@@ -14,32 +14,35 @@ Lexer ───────────► token stream
   │
   ▼
 Parser ──────────► AST (TranslationUnit)
+  │                  └─ subdir discovery: <dir>/melon.build files are parsed
+  │                     recursively into FrontendResult.children, sharing the
+  │                     root's ASTContext (interned names compare across files)
+  ▼
+Semantic analysis (runs over the root unit and every child unit)
+    ├─ DeclarationPass         (global symbol table: targets, options, lets,
+    │                           dependencies, generate blocks)
+    ├─ BindingPass             (resolve identifiers, attributes, checks)
+    └─ PropertyValidationPass  (scoped property registry, option typing)
   │
   ▼
-SemanticPassManager
-    ├─ DeclarationPass         (build symbol tables)
-    ├─ BindingPass             (resolve identifiers)
-    └─ PropertyValidationPass  (typecheck property values)
-  │
-  ▼
-GraphLoweringPass ────► BuildGraph (semantic-level IR)
-  │
+GraphLoweringPass ────► BuildGraph (fully resolved)
+  │                     THE CONFIGURE STEP: options, variables, conditions,
+  │                     interpolation, feature checks (ProbeEngine), and
+  │                     dependency probes/fetches evaluate in source order
+  │                     against a ConfigContext. Only taken branches lower.
   ▼
 GraphValidationManager
-    ├─ GraphNormalizationPass  (canonicalize paths, sort deps)
+    ├─ GraphNormalizationPass  (paths re-root per declaring file; sort deps)
+    ├─ GlobExpansionPass       (sources globs → concrete files)
     ├─ SelfDependencyPass      (G001)
     ├─ CycleDetectionPass      (G002)
-    └─ FilesystemValidationPass (G003-G005)
+    └─ FilesystemValidationPass (G003-G005, install files)
   │
   ▼
 BackendLoweringPass ──► BackendGraph (backend-specific IR)
   │
   ▼
-BackendValidationPassManager
-    └─ CMakeValidationPass     (B001, B002, B004)
-  │
-  ▼
-CMakeBackend.emit ─────► CMakeLists.txt text
+Backend validation → CMakeBackend / NinjaBackend .emit()
 ```
 
 The earlier CLI subcommands (`lex`, `parse`, `ast`, `sema`, `graph`) stop the pipeline at the named stage and print the IR of that stage. Diagnostics from any stage halt the pipeline before the next stage runs.
@@ -52,7 +55,8 @@ Hand-written, single-pass, single-character lookahead (`peek(1)` for two-char op
 
 - Keywords are recognized by tokenizing an identifier first, then looking it up in a static table.
 - String escapes are validated inline; invalid escapes produce `L003` but parsing of the literal continues.
-- Raw blocks are lexed as a single `RawBlock` token. The lexer counts brace depth so a raw block containing `{ }` survives intact. The token payload is the raw block's body, exclusive of the outer braces.
+- Raw blocks are lexed as a single `RawBlock` token following a mandatory backend-tag identifier (`raw cmake { ... }`). The lexer counts brace depth so a raw block containing `{ }` survives intact. The token payload is the raw block's body, exclusive of the outer braces.
+- `\$` keeps both bytes in the string lexeme so the parser's interpolation splitter can distinguish a literal `\${` from a real `${...}` interpolation.
 - The lexer always emits a terminating `EndOfFile` token, simplifying parser bounds checks.
 
 There is no fixup phase; tokens are immutable once produced. Diagnostics carry `SourceSpan`s tied directly to byte offsets in the source.
@@ -72,11 +76,13 @@ parse_expression  → parse_logical_or
 parse_logical_or  → parse_logical_and  ( (`||` | `or`)  parse_logical_and )*
 parse_logical_and → parse_equality     ( (`&&` | `and`) parse_equality    )*
 parse_equality    → parse_comparison   ( (`==` | `!=`)  parse_comparison  )*
-parse_comparison  → parse_unary        ( (`<`|`>`|`<=`|`>=`) parse_unary  )*
+parse_comparison  → parse_concat       ( (`<`|`>`|`<=`|`>=`) parse_concat   )*
+parse_concat      → parse_unary        ( `+` parse_unary )*
 parse_unary       → (`!` | `not`) parse_unary  |  parse_primary
 parse_primary     → `(` parse_expression `)`
                  |  parse_array
-                 |  parse_identifier_expression
+                 |  parse_check_expression
+                 |  parse_identifier_expression (plain or dotted attribute)
                  |  parse_literal
 ```
 
@@ -88,76 +94,94 @@ All nodes are allocated through `ASTContext::make<T>()`, which stores them in a 
 
 ## 4. Semantic Analysis
 
-Implemented in `src/Sema/Passes/`. Driven by `SemanticPassManager`. Each pass derives from `RecursiveASTVisitor` and contributes its own diagnostics vector.
+Implemented in `src/Sema/Passes/`. Each pass derives from `RecursiveASTVisitor` and contributes its own diagnostics vector. The pipeline runs each pass over the root unit and every subdir child unit (declarations hoist across all files before binding runs).
 
 ### 4.1 DeclarationPass
 
-Walks every `project`, `namespace`, and target declaration and inserts a `Symbol` into the enclosing `Scope`. Records each declaration in `SemanticContext::m_references` along with its fully qualified name (used later by the suggestion engine and by `BindingPass` for cross-namespace hints). Duplicate symbols within a scope emit `S001` or `S011`.
+Inserts a `Symbol` into the global scope for every target, `option`, `let`, `dependency`, and `generate` declaration. Melon has no namespaces: every symbol is global, which is what makes cross-file references between subdir children work. Duplicate symbols emit `S001` (targets) or `S011`.
 
 ### 4.2 BindingPass
 
-Walks every `IdentifierNode` and `QualifiedIdentifierNode`, resolves it against the current scope chain, and stores the resolved `Symbol*` and `SymbolKind` on the node. Failures emit:
+Walks every `IdentifierNode`, resolving it against the scope chain and storing the resolved `Symbol*` and `SymbolKind` on the node. Also validates the closed worlds of dotted attributes (`S016`, `host.*` / `compiler.*` / `project.*` / `<dep>.found` / `<gen>.outputs`) and check kinds (`S017`), and verifies a `test` block's `run` names a target (`S006`).
 
-- `S002` for unresolved bare identifiers,
-- `S008` for unresolved qualified identifiers,
-- `S009` for unknown namespace segments,
-- `S010` when a non-namespace symbol appears before `::`.
-
-`S002`, `S008`, and `S009` use `nearest_string` (`src/Support/SuggestionEngine.cc`) over scope-derived candidate pools to surface "did you mean" hints.
+Unresolved identifiers are hard errors (`S002`) — there is no backend-variable passthrough. `nearest_string` (`src/Support/SuggestionEngine.cc`) surfaces "did you mean" hints. The `languages` property value is exempt from binding: its identifiers name toolchains, not symbols.
 
 ### 4.3 PropertyValidationPass
 
-For each `PropertyNode`, looks the property name up in the `BuiltinProperties` registry (`src/Sema/BuiltinProperties.cc`). On hit, runs `TypeResolver` over the value and validates kind, array-ness, and (for `depends`) the resolved symbol kind. On miss, emits `S003` with a typo suggestion. Failures emit `S004`–`S007`.
+For each `PropertyNode`, looks the property name up in the `BuiltinProperties` registry (`src/Sema/BuiltinProperties.cc`), checks it is valid in the current scope (project vs target), then runs `TypeResolver` over the value and validates kind, array-ness, and visibility. On miss, emits `S003` with a typo suggestion. Failures emit `S004`–`S007`. The pass also enforces the file-structure rule (`S021`: root file holds exactly one project block, child files none), option default typing (`S012`/`S013`), interface-target `sources` rejection (`S018`), and per-element checks for the heterogeneous `deps` property.
 
-`TypeResolver` (`src/Sema/TypeResolver.cc`) maps `ExpressionNode` to `ResolvedType`. Both `UnaryOpNode` and `BinaryOpNode` resolve to `Boolean`; identifiers resolve to `Identifier`; literals reflect their literal type.
+`TypeResolver` (`src/Sema/TypeResolver.cc`) maps `ExpressionNode` to `ResolvedType`. Logical operators resolve to `Boolean`; `+` (concat) resolves to the operands' string/array type; identifiers bound to `let`/`option` declarations take the declared value's type; attributes take their known static type.
 
 ### 4.4 Symbol Table
 
-`SymbolTable` (`src/Sema/SymbolTable.cc`) owns the root `Scope`. Each `Scope` is a `std::unordered_map<InternedString, Symbol>` with a parent pointer. Lookups walk the chain; `lookup_local` does not. Helper methods `local_names()`, `local_names_of_kind()`, `visible_names()`, `visible_names_of_kind()` exist to feed the suggestion engine.
+`SymbolTable` (`src/Sema/SymbolTable.cc`) owns the root `Scope`. Each `Scope` is a `std::unordered_map<InternedString, Symbol>` with a parent pointer. Lookups walk the chain; `lookup_local` does not. Helper method `visible_names()` feeds the suggestion engine.
 
-`SymbolKind` values: `Project`, `Namespace`, `Target`, `Property`, `Variable`, `BuiltinProperty`, `BuiltinFunction`. `DeclarationPass` produces `Project`, `Namespace`, `Target`, and (since 0.4) `Variable` — both `let` and `option` declarations register as `Variable`-kind symbols so interpolation references (`${name}`) and bare-identifier conditions (`if enable_tests { ... }`) resolve through `BindingPass`.
+`SymbolKind` values: `Project`, `Target`, `Property`, `Variable`, `Dependency`, `Generate`. Both `let` and `option` declarations register as `Variable`-kind symbols; `dependency` and `generate` register their own kinds so `deps` and attribute reads can distinguish them.
 
-## 5. Graph Lowering and Validation
+## 5. Configure and Graph Lowering
+
+`GraphLoweringPass` (`src/Sema/Passes/GraphLoweringPass.cc`) is the configure
+step. It walks the units in source order and evaluates everything
+transpile-time against a `ConfigContext` (`src/Eval/ConfigContext.cc`):
+options (with `-D` overrides applied and leftovers diagnosed `C002`),
+variables, conditions (only the taken branch lowers), interpolation,
+attributes, `check` probes, dependency discovery (`pkg-config`), and fetches
+(`git clone` into `.melon/deps`). Expression evaluation lives in
+`src/Eval/Evaluator.cc`; the value universe (`bool` / `int` / `string` /
+string-array) and its comparison rules live in `src/Eval/Value.cc`;
+compiler detection and probe compilation live in `src/Eval/ProbeEngine.cc`.
 
 ### 5.1 BuildGraph
 
-The output of `GraphLoweringPass` (`src/Sema/Passes/GraphLoweringPass.cc`). Shape:
+The output shape is fully resolved and flat:
 
 ```
 BuildGraph
-├─ project_name   : string
-├─ directives     : [BuildDirective]
-└─ targets        : [BuildTarget*]
+├─ project_name, project_version, languages, root_dir
+├─ default_cpp_std / default_c_std / default_fortran_std, default_pic
+├─ targets        : [BuildTarget*]
+├─ dependencies   : [ExternalDependency*]  (resolved: found, cflags, libs, source_dir)
+├─ generates      : [GenerateRule*]        (inputs, outputs, interpolated command)
+├─ tests          : [TestCase]
+├─ installs       : [InstallRule]
+├─ raw_blocks     : [RawBlock]             (backend-tagged, dedented)
+└─ messages       : [string]               (transpile-time output for the CLI)
 
 BuildTarget
-├─ type, name, span
-├─ sources                                : [SourceFile]
+├─ type, name, span, root_dir
+├─ sources                                : [SourceFile]  (generated flag)
 ├─ include_dirs, defines, compile_options : typed and visibility-tagged lists
-├─ link_libraries                         : [LinkLibrary]      (raw names + visibility)
-├─ dependencies                           : [Dependency]       (target* + visibility)
+├─ link_options                           : [LinkLibrary] (raw flags + visibility)
+├─ link_libraries                         : [LinkLibrary] (deps strings + visibility)
+├─ dependencies                           : [Dependency]  (target* + visibility)
+├─ external_dependencies                  : [ExternalDependencyRef]
+├─ generate_edges                         : [GenerateRule*]
 ├─ aliases                                : [string]
-├─ cxx_standard, c_standard, fortran_standard : optional<int>
-├─ native_blocks                          : verbatim CMake strings
-└─ directives                             : [BuildDirective]   (target-local)
+├─ cxx_standard, c_standard, fortran_standard, pic, output_name, install
+└─ native_blocks                          : [RawBlock]    (tagged, target-local)
 ```
 
-`BuildDirective` is the common envelope for `option`, `let`, `message`, `raw`, `if/else`, `include`, `fetch_content`, and `package`. It carries `kind`, `name`, `value`, optional `description`, `then_directives`, `else_directives`, and a generic `arguments` key/value list (used by `fetch_content`).
+Targets lower when their declaration is reached (evaluation order is
+correct for property values), but `deps` identifier wiring is deferred to a
+`wire_pending()` pass at the end so forward references and targets declared
+inside conditionals resolve against the final shell set. A name that
+resolves to a conditionally-excluded target is an error (`S006`).
 
-The lowering pass runs in two phases: first it declares every target so cross-references work, then it walks bodies to lower properties and statements.
+### 5.2 Subdir Lowering
 
-### 5.2 Conditional Lowering
-
-The condition expression is rendered to a CMake-syntax string by `GraphLoweringPass::expression_to_string`. This is the only place where Melon operator syntax is translated to CMake operator syntax. The function tracks precedence and adds parentheses when a child binds looser than its parent so the CMake parser regroups the tree identically. See section 6.3 for the operator table.
+`visit_subdir` switches the current unit (and with it the path root) and
+walks the child file's statements inline, so evaluation order across files
+matches the textual position of each `subdir` statement.
 
 ### 5.3 Graph Validation Passes
 
 `GraphValidationManager` (`src/Graph/GraphValidationManager.cc`) runs:
 
-1. **GraphNormalizationPass** — canonicalizes filesystem paths and sorts dependency, define, and include lists so the rendered output is deterministic.
-2. **GlobExpansionPass** — resolves `*`/`?`/`**` patterns in target sources into concrete file lists via `Melon::expand_glob` (`src/Support/Glob.cc`). Patterns that match zero files emit `G006 NoGlobMatch` (Warning) and are removed from the source vector. Resolved entries inherit the pattern's source span so downstream diagnostics still point at the user's `.melon` line.
-3. **SelfDependencyPass** — flags `depends [self]` (`G001`).
+1. **GraphNormalizationPass** — canonicalizes filesystem paths (re-rooting relatives at the declaring file's directory, never for generated sources) and sorts dependency, define, and include lists so the rendered output is deterministic.
+2. **GlobExpansionPass** — resolves `*`/`?`/`**` patterns in target sources into concrete file lists via `Melon::expand_glob` (`src/Support/Glob.cc`). Patterns that match zero files emit `G006 NoGlobMatch` (Warning) and are removed from the source vector. Generated sources are never globbed.
+3. **SelfDependencyPass** — flags `deps [self]` (`G001`).
 4. **CycleDetectionPass** — flags `a → b → a` chains (`G002`).
-5. **FilesystemValidationPass** — checks that every source path exists (`G003`), is not duplicated (`G004`), and that every `include_dirs` path exists (`G005`).
+5. **FilesystemValidationPass** — checks that every source path exists (`G003`; generated sources skip), is not duplicated (`G004`), every `include_dirs` path exists (`G005`), and every install file exists (`G003`).
 
 The order matters in two specific places: normalization runs first so the cycle and dedup checks operate on canonical paths, and glob expansion runs after normalization (so patterns are absolute) but before filesystem validation (so the existence check sees the expanded list rather than the patterns).
 
@@ -165,7 +189,7 @@ The order matters in two specific places: normalization runs first so the cycle 
 
 ### 6.1 BackendGraph
 
-`BackendLoweringPass` (`src/Backend/BackendLoweringPass.cc`) translates `BuildGraph` into a `BackendGraph` whose shape mirrors the build graph but uses backend-specific value types (`std::filesystem::path` for paths, raw strings for defines). The split exists so future backends can add their own per-target fields without polluting the semantic IR.
+`BackendLoweringPass` (`src/Backend/BackendLoweringPass.cc`) translates `BuildGraph` into a `BackendGraph`: same shape, but with `std::filesystem::path` source/include types, index-based references into the `dependencies` and `generates` vectors (value copies — no graph pointers), and remapped `run` pointers on tests. The split exists so future backends can add their own per-target fields without polluting the semantic IR.
 
 ### 6.2 BackendValidationPassManager
 
@@ -177,78 +201,50 @@ Currently runs only `CMakeValidationPass`:
 
 ### 6.3 CMakeBackend Emission
 
-`src/Backend/Backends/CMakeBackend.cc`. Single-pass, line-oriented writer with a fixed timestamped header. Mapping rules:
+`src/Backend/Backends/CMakeBackend.cc`. Single-pass, line-oriented writer with a fixed timestamped header. Everything it receives is already resolved, so emission is mechanical. Mapping rules:
 
-**Directives**
+**Graph level**
 
-| BuildDirectiveKind | Emitted CMake                                                |
-|--------------------|--------------------------------------------------------------|
-| `Option`           | `option(<name> "<description>" ON|OFF)`                      |
-| `Variable`         | `set(<name> <value>)`                                        |
-| `Message`          | `message(STATUS "<value>")`                                  |
-| `NativeBlock`      | `<value>` verbatim, newline-terminated                       |
-| `Conditional`      | `if(<value>) ... [else() ...] endif()`                       |
-| `Include`          | `include(<quoted path>)`                                     |
-| `FetchContent`     | `include(FetchContent); FetchContent_Declare(...); FetchContent_MakeAvailable(...)` |
-| `Package`          | `find_package(<name> REQUIRED)`                              |
+| BuildGraph field | Emitted CMake |
+|---|---|
+| `project_name` / `project_version` / `languages` | `project(<name> [VERSION v] [LANGUAGES C CXX Fortran])` |
+| any install rules | `include(GNUInstallDirs)` |
+| `dependencies` (system) | `find_package(<pkg> [version] [REQUIRED] [COMPONENTS ...])` |
+| `dependencies` (fetched) | `add_subdirectory(.melon/deps/<name>)` — sources were cloned at transpile time |
+| `raw_blocks` tagged `cmake` | verbatim, dedented |
+| `generates` | `add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/... COMMAND sh -c "..." DEPENDS ...)` |
+| `tests` | `enable_testing()` + `add_test(NAME ... COMMAND <target> [args])` + `set_tests_properties(... TIMEOUT n)` |
+| `installs` + targets with `install` | `install(TARGETS ...)`, `install(DIRECTORY/FILES ... DESTINATION ...)` |
 
 **Targets**
 
-`executable` → `add_executable`. `static_library` → `add_library(... STATIC ...)`. `shared_library` → `add_library(... SHARED ...)`. `interface` → `add_library(... INTERFACE)` with no `sources` line. Per-target lists are emitted in this order, each call carrying the appropriate `PUBLIC`/`PRIVATE`/`INTERFACE` keyword:
+`executable` → `add_executable`. `static_library` → `add_library(... STATIC ...)`. `shared_library` → `add_library(... SHARED ...)`. `interface` → `add_library(... INTERFACE)`. Source paths render relative to the project root when under it (the generated file is portable and commit-able); generated sources render under `${CMAKE_CURRENT_BINARY_DIR}`. Per-target lists are emitted in this order, each call carrying the appropriate `PUBLIC`/`PRIVATE`/`INTERFACE` keyword:
 
-| Melon field        | CMake call                                          |
-|--------------------|-----------------------------------------------------|
-| `include_dirs`     | `target_include_directories`                        |
-| `defines`          | `target_compile_definitions`                        |
-| `compile_options`  | `target_compile_options`                            |
-| `depends`          | `target_link_libraries` (target names)              |
-| `link_libraries`   | `target_link_libraries` (raw names; separate call)  |
-| `cxx_/c_/fortran_standard` | `set_target_properties(... PROPERTIES ...)` |
-| `aliases`          | `add_library(<alias> ALIAS <target>)` per name; suppressed when target type is `Executable` |
+| Melon field | CMake call |
+|---|---|
+| `include_dirs` | `target_include_directories` |
+| `defines` | `target_compile_definitions` |
+| `compile_options` | `target_compile_options` |
+| `link_options` | `target_link_options` |
+| `dependencies` | `target_link_libraries` (target names) |
+| `external_dependencies` | `target_link_libraries` (`links` or `<name>::<name>`; separate call) |
+| `link_libraries` | `target_link_libraries` (raw names; separate call) |
+| standards, `pic`, `output_name` | `set_target_properties(... PROPERTIES ...)` |
+| `aliases` | `add_library(<alias> ALIAS <target>)` per name; suppressed on executables |
 
-The visibility split is handled by a shared `emit_visibility_groups<T>` template in `CMakeBackend.cc` so adding a new visibility-aware list property is one new field on `BuildTarget`/`BackendTarget` plus one call to the helper.
-
-**String interpolation.** `InterpolatedStringNode` segments are stitched back together by `GraphLoweringPass::expression_to_string` into a CMake string literal with `${name}` for interpolation segments. CMake substitutes at configure time, so the backend itself does no work. `FilesystemValidationPass` skips any source or include-dir path containing `${` — those values cannot be checked until CMake resolves them.
-
-**Conditional operators**
-
-The lowering pass produces strings the backend writes literally. The mapping is:
-
-| Melon            | CMake                          |
-|------------------|--------------------------------|
-| `!x`, `not x`    | `NOT x`                        |
-| `a && b`, `a and b` | `a AND b`                   |
-| `a \|\| b`, `a or b` | `a OR b`                   |
-| `a == b`         | `a STREQUAL b`                 |
-| `a != b`         | `NOT (a STREQUAL b)`           |
-| `a < b`          | `a LESS b`                     |
-| `a > b`          | `a GREATER b`                  |
-| `a <= b`         | `a LESS_EQUAL b`               |
-| `a >= b`         | `a GREATER_EQUAL b`            |
-| `(expr)`         | `(expr)` (only when needed)    |
-
-Precedence used for paren insertion mirrors CMake's `if()`: `OR < AND < NOT < comparison < atom`.
+The visibility split is handled by a shared `emit_visibility_groups<T>` template so adding a new visibility-aware list property is one new field on `BuildTarget`/`BackendTarget` plus one call to the helper.
 
 ### 6.4 CMake Backend Caveats
 
-These are the corners where Melon's surface language and CMake's actual semantics do not align one-to-one. They are not bugs; they are intentional design points.
-
-- **`==` is always string comparison.** Emitted as `STREQUAL`, never `EQUAL`. CMake's `EQUAL` requires both sides to be numeric; since most identifiers in Melon resolve to CMake variables (which are always strings at evaluate time), `STREQUAL` is the predictable choice. To compare numerically, use `<`/`>`/`<=`/`>=`, which emit `LESS`/`GREATER`/`LESS_EQUAL`/`GREATER_EQUAL`.
-- **`!=` has no direct CMake operator.** It lowers to `NOT (a STREQUAL b)`. The parentheses are mandatory because `NOT` binds tighter than the surrounding logical operators; without them, `a != b and c` would regroup wrongly.
-- **String literals in conditions are emitted unquoted.** `target_os == "Linux"` becomes `target_os STREQUAL Linux`. CMake accepts unquoted text as a literal in `if()`. This is consistent with how `let target_os = "Linux"` lowers to `set(target_os Linux)`.
-- **No version comparison.** CMake's `VERSION_LESS`/`VERSION_EQUAL` family is not surfaced. Drop to a raw block for version arithmetic.
-- **Raw-block `@WS:N` is sticky.** Once set, it applies to every subsequent line in the same raw block until `@WS:off` or the block ends. This includes blank lines (which are still considered for indentation purposes; an explicit blank line yields a blank line in the output, not N spaces).
-- **`fetch_content` unrecognized keys are uppercased and forwarded.** This makes any `FetchContent_Declare` keyword reachable from Melon, but the inverse — Melon-level type checking on those keys — does not happen. Misspelling an option will silently produce invalid CMake.
-- **`include` does not check the included file exists.** That is a filesystem concern handled by CMake at configure time, not by Melon at transpile time.
-- **`interface` targets reject `sources`.** This is enforced by the lowering pass, not the parser; the diagnostic is `B001`-class.
-- **Language standards have two lowerings.** `cpp_standard 23` at project scope synthesises a `Variable` directive (`set(CMAKE_CXX_STANDARD 23)`); at target scope it lives on the `BuildTarget` and emits via `set_target_properties(... PROPERTIES CXX_STANDARD 23)`. The scope check happens in `lower_directive` (project case) and in `visit_property` (target case).
-- **`aliases` are dropped on executables.** CMake forbids `add_library(... ALIAS executable)`. The CMake backend silently skips the alias rather than emit invalid CMake. A future `B005`-class diagnostic could surface this at validation time.
-- **`link` and `depends` emit separate `target_link_libraries` calls.** Both groups go to the same CMake command, but keeping them in separate calls preserves the source-level distinction in the emitted file and keeps any future per-group post-processing tractable.
-- **Unresolved interpolation names are warnings.** `${MELON_FOO}` references a CMake variable Melon cannot see. The pipeline continues; the typo hint still runs against visible Melon symbols. The bare-identifier path (`if some_var { ... }`) follows the same rule.
+- **`aliases` are dropped on executables.** CMake forbids `add_library(... ALIAS executable)`.
+- **System-dependency probing vs `find_package`.** `<dep>.found` and version checks use `pkg-config` at transpile time, while the emitted `find_package` re-discovers at configure time and is more capable (config-mode packages without `.pc` files). A package visible only to CMake reports `found == false` at transpile time — gate optional usage accordingly.
+- **Fetch is git-only.** `url`/`hash` archive fetch is reserved (`G008` if used).
+- **Raw blocks with other tags are dropped silently** — that is their documented semantics, not a warning.
+- **Configure-time knobs do not exist in the output.** Options were evaluated at transpile time; to change them, re-run `melon backend -Dname=value` and regenerate.
 
 ### 6.5 NinjaBackend
 
-`src/Backend/Backends/NinjaBackend.cc` (emission) + `src/Backend/Passes/NinjaValidationPass.cc` (validation). Selected with `melon backend --name ninja <file>`. Ninja is a build *executor*, not a generator; it expects fully-baked commands, inputs, and outputs. Melon's language surface is largely CMake-shaped (configure-time `if`, `option`, `let`, `${var}` expansion, `find_package`, raw blocks), so NinjaBackend accepts a strict subset and surfaces everything else as a `# skipped (no Ninja equivalent): ...` comment. The matching `B003` Warning diagnostics are produced by `NinjaValidationPass`, which runs before emit; see `docs/Backends.md` for the architectural framing of validation-vs-emit and the full subset table.
+`src/Backend/Backends/NinjaBackend.cc` (emission) + `src/Backend/Passes/NinjaValidationPass.cc` (validation). Ninja is a build *executor*: it consumes fully-baked commands, inputs, and outputs. That matches the graph exactly — the configure step already resolved every option, condition, probe, and fetch, so the old "skipped constructs" table is gone.
 
 **What it emits** for each target:
 
@@ -258,7 +254,7 @@ rule cxx_compile
   depfile = $out.d
   deps = gcc
 
-cflags_<target> = -std=c++23 -Wall
+cflags_<target> = -std=c++23 -Wall -fPIC
 defines_<target> = -DAPI_VERSION=1
 includes_<target> = -Iinclude
 
@@ -271,29 +267,15 @@ build $builddir/<output>: link_exe|link_static|link_shared <objs...> <dep archiv
   libs = $libs_<target>
 ```
 
-Plus phony convenience rules: every target gets `build <name>: phony $builddir/<output>`, and each entry in `aliases [ ... ]` becomes its own phony.
+Plus: phony convenience rules per target and alias; a per-generate `rule generate_<name>` + `build $builddir/<outputs>: ... <inputs>` edge (generated sources compile as ordinary edges of the consumer); `rule run_test` + a `test` phony; `install_file`/`install_exec` rules + an `install` phony driven by a `prefix` variable (default `/usr/local`); `raw ninja` blocks verbatim; a `default` statement covering the real target outputs (test/install stay opt-in).
 
-**Visibility propagation.** `compute_effective(target)` walks the dependency graph one hop. For each direct dep, its PUBLIC and INTERFACE entries (include_dirs, defines, compile_options, link) are folded into the consumer's per-target flags. PRIVATE stays with the declaring target. INTERFACE-on-self stays out of self's own compile commands. Multi-hop transitive propagation is a known limitation — for the common case of a flat dependency layer it produces correct flag ordering; for deep chains the user must declare intermediate hops explicitly.
+**Visibility propagation.** `compute_effective(target)` walks the dependency graph one hop. For each direct dep (target or external), its PUBLIC and INTERFACE entries fold into the consumer's flags. PRIVATE stays with the declaring target. Multi-hop transitive propagation is a known limitation.
 
-**Link-entry mapping.** `link [ "pthread" ]` → `-lpthread`. `link [ "fmt::fmt" ]` → `-lfmt` (best-effort: namespace stripped). Values starting with `-`, or containing `/`, pass through verbatim so users can spell out absolute archive paths or raw linker flags.
+**External dependencies.** pkg-config `cflags` fold into the compile line, `libs` into the link line. A required dependency that pkg-config could not find is a hard `B005` error from the validation pass; a fetched dependency with no `melon.build` of its own warns (`B003`) and is skipped.
+
+**Link-entry mapping.** `deps [ "pthread" ]` → `-lpthread`. `deps [ "fmt::fmt" ]` → `-lfmt` (namespace stripped). Values starting with `-`, or containing `/`, pass through verbatim.
 
 **Interface targets** become `build <name>: phony` (no inputs). They contribute usage requirements via the visibility walk but have no buildable output.
-
-**What is intentionally not supported** (each gets a skip comment in the output):
-
-| Melon construct | Reason |
-|---|---|
-| `option` | CMake configure-time concept; no Ninja equivalent. |
-| `let` | Ditto — Melon cannot resolve user-controlled values at transpile time. |
-| `message` | Configure-time print. |
-| `if` / `else` | Configure-time control flow. Build-time conditionals require generator-side logic Ninja does not have. |
-| `raw { ... }` | Verbatim CMake syntax. |
-| `fetch_content` | Requires a downloader and a generator. |
-| `package` | No `find_package` analogue. |
-| Conditional target properties (`TargetProperty` directives) | Depend on `if` evaluation. |
-| Target `native_blocks` | Raw CMake on a target. |
-
-A user who needs these features should stay with the CMake backend. NinjaBackend is most useful for projects that want a fast, direct build with no configure step — typically applications whose flags are static and whose dependencies are either bundled or system-installed.
 
 ## 7. Diagnostics Subsystem
 
@@ -311,7 +293,7 @@ The suggestion engine (`src/Support/SuggestionEngine.cc`) wraps a Levenshtein di
 
 ### 7.2 Backend-Emitted Diagnostics
 
-The `Backend` base class (`include/Melon/Backend/Backend.hpp`) exposes a `diagnostics()` accessor returning a `const std::vector<Diagnostic>&`. NinjaBackend pushes a `B003 UnsupportedBackendFeature` warning per skipped construct (option, let, message, if/else, raw, include, fetch_content, package, TargetProperty) with the originating `BuildDirective.span` as the primary label. The `Backend` command in the CLI fetches these after `emit()` and pipes them through `DiagnosticReporter::render_list` so they ride the same `--suppress` / `--Werror` rails as the parser- and sema-level diagnostics. `BuildDirective.span` is populated uniformly in `GraphLoweringPass::lower_directives` from `statement->span`, so any future backend that wants to attribute "I cannot express this" warnings already has the source location for free.
+The `Backend` base class (`include/Melon/Backend/Backend.hpp`) exposes a `diagnostics()` accessor returning a `const std::vector<Diagnostic>&`. Neither backend emits diagnostics from `emit()` — every check lives in the backend's validation pass (NinjaValidationPass owns `B003`/`B005`), so there is exactly one reporting path. The `Backend` command renders `backend->diagnostics()` after `emit()` through `DiagnosticReporter::render_list` regardless, so the channel stays available for genuinely emit-time-only failures.
 
 ## 8. CLI Architecture
 
@@ -335,17 +317,19 @@ Nothing else in the pipeline needs to know about the new backend. The `BackendGr
 
 ## 11. Adding a New Statement or Property
 
-- **New statement**: extend `TokenType` and lexer keyword table; add an AST node (statement or expression as appropriate); extend `ASTNodeKind`, `ASTVisitor`, `RecursiveASTVisitor`, `ASTPrinter`, `ASTJsonDumper`; add a `parse_<name>` method and dispatch it from `parse_statement`; add a `visit_<name>` to `GraphLoweringPass` that produces a `BuildDirective` (introducing a new `BuildDirectiveKind` if no existing one fits); emit it from `CMakeBackend`.
-- **New built-in property**: add an entry to `BuiltinProperties::BuiltinProperties` with name, semantic type, array-ness, and optional symbol-kind constraint. The existing `PropertyValidationPass` and `GraphLoweringPass` paths pick it up automatically if the new property maps to an existing `BuildTarget` field; otherwise add a field and emit logic in the CMake backend.
+- **New statement**: extend `TokenType` and the lexer keyword table; add an AST node; extend `ASTNodeKind`, `ASTVisitor`, `RecursiveASTVisitor`, `ASTPrinter`, `ASTJsonDumper`; add a `parse_<name>` method and dispatch it from `parse_statement` (plus `synchronize()`); add a `visit_<name>` to `DeclarationPass`/`BindingPass` as appropriate; lower it in `GraphLoweringPass` (evaluating any expressions through the `Evaluator`); emit it from the backends.
+- **New built-in property**: add an entry to `BuiltinProperties::BuiltinProperties` with name, semantic type, array-ness, visibility support, and scope. `PropertyValidationPass` picks it up automatically; evaluation and graph emission need a branch in `GraphLoweringPass::lower_target_property` / `lower_project_property`, a `BuildTarget`/`BackendTarget` field, and emission in each backend.
 
 ## 12. Bootstrap
 
-The project builds itself: `CMake-bootstrap.melon` is the Melon source that lowers to the checked-in `CMakeLists.txt`. After modifying the source list, regenerate with:
+The project builds itself: `melon.build` (+ `tests/melon.build`) is the Melon source that lowers to the checked-in `CMakeLists.txt`. After modifying the source list, regenerate with:
 
 ```
-# compiles previous transpiler code of melon
+# compiles the current transpiler
 cmake --build build --target melon
 
-# bootstraps the current build system
-build/melon backend --name cmake CMake-bootstrap.melon -o CMakeLists.txt
+# bootstraps the build system
+build/melon backend melon.build -o CMakeLists.txt
 ```
+
+Fetched dependencies land in `.melon/deps/` (git-cloned at transpile time, gitignored), so regeneration needs network only on the first run.

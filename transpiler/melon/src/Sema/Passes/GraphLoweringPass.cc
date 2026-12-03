@@ -1,184 +1,437 @@
-#include <Melon/AST/ArrayNode.hpp>
-#include <Melon/AST/BinaryOpNode.hpp>
-#include <Melon/AST/BuildDirectiveNodes.hpp>
-#include <Melon/AST/IdentifierNode.hpp>
-#include <Melon/AST/InterpolatedStringNode.hpp>
-#include <Melon/AST/LiteralNode.hpp>
-#include <Melon/AST/LiteralUtils.hpp>
-#include <Melon/AST/NamespaceNode.hpp>
-#include <Melon/AST/NativeBlockNode.hpp>
-#include <Melon/AST/PackageNode.hpp>
-#include <Melon/AST/ProjectNode.hpp>
-#include <Melon/AST/PropertyNode.hpp>
-#include <Melon/AST/QualifiedIdentifierNode.hpp>
-#include <Melon/AST/TargetNode.hpp>
-#include <Melon/AST/UnaryOpNode.hpp>
 #include <Melon/Sema/Passes/GraphLoweringPass.hpp>
 
-#include <optional>
+#include <functional>
+
+#include <Melon/AST/ArrayNode.hpp>
+#include <Melon/AST/AttributeNode.hpp>
+#include <Melon/AST/BinaryOpNode.hpp>
+#include <Melon/AST/DeclarationNodes.hpp>
+#include <Melon/AST/DependencyNode.hpp>
+#include <Melon/AST/GenerateNode.hpp>
+#include <Melon/AST/IdentifierNode.hpp>
+#include <Melon/AST/InstallNodes.hpp>
+#include <Melon/AST/LiteralNode.hpp>
+#include <Melon/AST/NativeBlockNode.hpp>
+#include <Melon/AST/ProjectNode.hpp>
+#include <Melon/AST/PropertyNode.hpp>
+#include <Melon/AST/SubdirNode.hpp>
+#include <Melon/AST/TargetNode.hpp>
+#include <Melon/AST/TestNode.hpp>
+#include <Melon/Diagnostics/DiagnosticBuilder.hpp>
 
 namespace Melon
 {
 
-namespace
-{
+GraphLoweringPass::GraphLoweringPass(GraphContext& context, ConfigContext& config,
+                                     std::vector<Diagnostic>& diagnostics)
 
-//
-// extract a string value from a property element. Plain string literals
-// pass through verbatim; interpolated strings render to a CMake-substitutable
-// `text${name}text` form so CMake handles the variable expansion at configure
-// time. Non-string expressions return nullopt so the caller can skip them.
-//
-
-auto render_string(ExpressionNode* expression) -> std::optional<std::string>
-{
-  if (auto* literal = dynamic_cast<LiteralNode*>(expression))
-  {
-    if (!std::holds_alternative<std::string>(literal->value))
-    {
-      return std::nullopt;
-    }
-
-    return std::get<std::string>(literal->value);
-  }
-
-  if (auto* interpolated = dynamic_cast<InterpolatedStringNode*>(expression))
-  {
-    std::string result;
-
-    for (const auto& segment : interpolated->segments)
-    {
-      if (segment.kind == StringSegmentKind::Interpolation)
-      {
-        result.append("${").append(segment.text).append("}");
-      }
-      else
-      {
-        result.append(segment.text);
-      }
-    }
-
-    return result;
-  }
-
-  return std::nullopt;
-}
-
-} // namespace
-
-GraphLoweringPass::GraphLoweringPass(GraphContext& context)
-
-    : m_context(context)
+    : m_context(context), m_config(config), m_evaluator(config, diagnostics),
+      m_diagnostics(diagnostics)
 {
 }
 
-auto GraphLoweringPass::run(TranslationUnit& unit) -> BuildGraph
+auto GraphLoweringPass::emit_error(DiagnosticCode code, SourceSpan span,
+                                   const std::string& message, const std::string& help) -> void
+{
+  auto builder = DiagnosticBuilder(DiagnosticSeverity::Error, code).primary(span, message);
+
+  if (!help.empty())
+  {
+    builder.help(help);
+  }
+
+  m_diagnostics.push_back(builder.build());
+}
+
+auto GraphLoweringPass::prescan_languages(const TranslationUnit& root) -> std::vector<std::string>
 {
   //
-  // phase 1:
-  // create all graph targets first
+  // languages is declarative metadata: it must appear unconditionally in the
+  // project block, and the toolchain is configured from it before any check
+  // or compiler.* attribute can evaluate.
   //
 
-  for (auto* statement : unit.statements)
+  for (auto* statement : root.statements)
   {
-    if (!statement)
+    auto* project = dynamic_cast<ProjectNode*>(statement);
+
+    if (!project)
     {
       continue;
     }
 
-    statement->accept(*this);
-
-    auto* project = dynamic_cast<ProjectNode*>(statement);
-
-    if (project)
+    for (auto* inner : project->statements)
     {
-      lower_target_declarations(project->statements);
-    }
-    else
-    {
-      lower_target_declarations({statement});
-    }
-  }
+      auto* property = dynamic_cast<PropertyNode*>(inner);
 
-  //
-  // phase 2:
-  // lower properties + dependencies
-  //
-
-  for (auto& [graph_target, ast_target] : m_ast_targets)
-  {
-    m_current_target = graph_target;
-
-    for (auto* statement : ast_target->statements)
-    {
-      if (statement)
+      if (!property || property->name.view() != "languages")
       {
-        statement->accept(*this);
+        continue;
       }
+
+      auto* array = dynamic_cast<ArrayNode*>(property->value);
+
+      if (!array)
+      {
+        continue;
+      }
+
+      std::vector<std::string> languages;
+
+      for (auto* element : array->elements)
+      {
+        if (auto* identifier = dynamic_cast<IdentifierNode*>(element))
+        {
+          languages.push_back(std::string(identifier->name.view()));
+        }
+      }
+
+      return languages;
     }
   }
 
-  m_current_target = nullptr;
-
-  return m_graph;
+  return {};
 }
 
-auto GraphLoweringPass::lower_target_declaration(TargetNode& node) -> void
+auto GraphLoweringPass::run(const std::vector<Unit>& units) -> BuildGraph
 {
-  auto* target = m_context.make<BuildTarget>();
+  m_units        = &units;
+  m_current_unit = 0;
+  m_current_dir  = units.front().dir;
 
-  target->id           = m_graph.targets.size();
-  target->name         = node.name;
-  target->backend_name = node.qualified_name;
-  target->span         = node.span;
-  target->type         = node.type;
+  m_graph.root_dir = units.front().dir;
 
-  m_graph.targets.push_back(target);
+  //
+  // toolchain configuration precedes evaluation so check probes and
+  // compiler.* attributes resolve from the start.
+  //
 
-  m_targets[&node]      = target;
-  m_ast_targets[target] = &node;
+  m_graph.languages = prescan_languages(*units.front().unit);
+
+  m_config.probes().configure(m_config.compiler_override, m_graph.languages);
+
+  walk(units.front().unit->statements);
+
+  wire_pending();
+
+  apply_project_defaults();
+
+  m_config.finish_overrides(m_diagnostics);
+
+  return std::move(m_graph);
 }
 
-auto GraphLoweringPass::lower_target_declarations(const StatementList& statements)
-
-  -> void
+void GraphLoweringPass::walk(const StatementList& statements)
 {
   for (auto* statement : statements)
   {
-    if (!statement)
+    if (statement)
     {
-      continue;
-    }
-
-    if (auto* target = dynamic_cast<TargetNode*>(statement))
-    {
-      lower_target_declaration(*target);
-
-      continue;
-    }
-
-    if (auto* project = dynamic_cast<ProjectNode*>(statement))
-    {
-      lower_target_declarations(project->statements);
-
-      continue;
-    }
-
-    if (auto* ns = dynamic_cast<NamespaceNode*>(statement))
-    {
-      lower_target_declarations(ns->statements);
+      statement->accept(*this);
     }
   }
 }
 
 void GraphLoweringPass::visit_project(ProjectNode& node)
 {
-  m_graph.project_name = std::string(node.name.view());
-  m_graph.directives   = lower_directives(node.statements);
+  m_graph.project_name   = std::string(node.name.view());
+  m_config.project_name  = m_graph.project_name;
+
+  walk(node.statements);
 }
 
-auto GraphLoweringPass::collect_strings(
-  PropertyNode& node, const std::function<void(std::string, SourceSpan)>& emit) -> void
+void GraphLoweringPass::visit_target(TargetNode& node)
+{
+  auto* target = m_context.make<BuildTarget>();
+
+  target->id           = m_graph.targets.size();
+  target->name         = node.name;
+  target->backend_name = std::string(node.name.view());
+  target->span         = node.span;
+  target->type         = node.type;
+  target->root_dir     = m_current_dir;
+
+  m_graph.targets.push_back(target);
+
+  m_target_by_name[std::string(node.name.view())] = target;
+
+  auto* previous = m_current_target;
+
+  m_current_target = target;
+
+  walk(node.statements);
+
+  m_current_target = previous;
+}
+
+void GraphLoweringPass::lower_project_property(PropertyNode& node)
+{
+  const auto name = std::string(node.name.view());
+
+  if (name == "version")
+  {
+    if (auto value = m_evaluator.eval_string(node.value))
+    {
+      m_graph.project_version  = *value;
+      m_config.project_version = *value;
+    }
+
+    return;
+  }
+
+  if (name == "languages")
+  {
+    //
+    // consumed by prescan_languages before evaluation began
+    //
+
+    return;
+  }
+
+  auto take_int = [&](std::optional<std::int64_t>& sink)
+  {
+    auto value = m_evaluator.eval(node.value);
+
+    if (value && std::holds_alternative<std::int64_t>(*value))
+    {
+      sink = std::get<std::int64_t>(*value);
+    }
+  };
+
+  if (name == "cpp_std")
+  {
+    take_int(m_graph.default_cpp_std);
+
+    return;
+  }
+
+  if (name == "c_std")
+  {
+    take_int(m_graph.default_c_std);
+
+    return;
+  }
+
+  if (name == "fortran_std")
+  {
+    take_int(m_graph.default_fortran_std);
+
+    return;
+  }
+
+  if (name == "pic")
+  {
+    if (auto value = m_evaluator.eval_condition(node.value))
+    {
+      m_graph.default_pic = *value;
+    }
+
+    return;
+  }
+}
+
+void GraphLoweringPass::visit_property(PropertyNode& node)
+{
+  if (!m_current_target)
+  {
+    lower_project_property(node);
+
+    return;
+  }
+
+  lower_target_property(node);
+}
+
+void GraphLoweringPass::lower_target_property(PropertyNode& node)
+{
+  const auto name       = std::string(node.name.view());
+  const auto visibility = node.visibility;
+
+  auto* target = m_current_target;
+
+  auto collect = [&](const std::function<void(std::string, SourceSpan)>& emit)
+  {
+    auto values = m_evaluator.eval(node.value);
+
+    if (!values)
+    {
+      return;
+    }
+
+    if (const auto* array = std::get_if<std::vector<std::string>>(&*values))
+    {
+      for (const auto& value : *array)
+      {
+        emit(value, node.value->span);
+      }
+
+      return;
+    }
+
+    emit(value_render(*values), node.value->span);
+  };
+
+  if (name == "sources")
+  {
+    collect(
+      [&](std::string value, SourceSpan span)
+      {
+        SourceFile source{.path = std::filesystem::path(value), .span = span};
+
+        //
+        // sources produced by a generate block get their edge wired and skip
+        // filesystem validation (the file does not exist yet).
+        //
+
+        if (const auto found = m_generate_outputs.find(value);
+            found != m_generate_outputs.end())
+        {
+          source.generated = true;
+
+          //
+          // one edge per rule per target, regardless of how many outputs the
+          // target consumes
+          //
+
+          const auto* rule = found->second;
+
+          if (std::ranges::find(target->generate_edges, rule) == target->generate_edges.end())
+          {
+            target->generate_edges.push_back(rule);
+          }
+        }
+
+        target->sources.push_back(std::move(source));
+      });
+
+    return;
+  }
+
+  if (name == "include_dirs")
+  {
+    collect(
+      [&](std::string value, SourceSpan span)
+      {
+        target->include_dirs.push_back(IncludeDirectory{
+          .path = std::filesystem::path(value), .visibility = visibility, .span = span});
+      });
+
+    return;
+  }
+
+  if (name == "defines")
+  {
+    collect(
+      [&](std::string value, SourceSpan span)
+      {
+        target->defines.push_back(
+          Define{.value = std::move(value), .visibility = visibility, .span = span});
+      });
+
+    return;
+  }
+
+  if (name == "compile_options")
+  {
+    collect(
+      [&](std::string value, SourceSpan span)
+      {
+        target->compile_options.push_back(
+          CompileOption{.value = std::move(value), .visibility = visibility, .span = span});
+      });
+
+    return;
+  }
+
+  if (name == "link_options")
+  {
+    collect(
+      [&](std::string value, SourceSpan span)
+      {
+        target->link_options.push_back(
+          LinkLibrary{.value = std::move(value), .visibility = visibility, .span = span});
+      });
+
+    return;
+  }
+
+  if (name == "aliases")
+  {
+    collect([&](std::string value, SourceSpan) { target->aliases.push_back(std::move(value)); });
+
+    return;
+  }
+
+  if (name == "deps")
+  {
+    lower_deps(node);
+
+    return;
+  }
+
+  auto take_int = [&](std::optional<std::int64_t>& sink)
+  {
+    auto value = m_evaluator.eval(node.value);
+
+    if (value && std::holds_alternative<std::int64_t>(*value))
+    {
+      sink = std::get<std::int64_t>(*value);
+    }
+  };
+
+  if (name == "cpp_std")
+  {
+    take_int(target->cxx_standard);
+
+    return;
+  }
+
+  if (name == "c_std")
+  {
+    take_int(target->c_standard);
+
+    return;
+  }
+
+  if (name == "fortran_std")
+  {
+    take_int(target->fortran_standard);
+
+    return;
+  }
+
+  if (name == "pic")
+  {
+    if (auto value = m_evaluator.eval_condition(node.value))
+    {
+      target->pic = *value;
+    }
+
+    return;
+  }
+
+  if (name == "output_name")
+  {
+    if (auto value = m_evaluator.eval_string(node.value))
+    {
+      target->output_name = *value;
+    }
+
+    return;
+  }
+
+  if (name == "install")
+  {
+    if (auto value = m_evaluator.eval_condition(node.value))
+    {
+      target->install = *value;
+    }
+
+    return;
+  }
+}
+
+void GraphLoweringPass::lower_deps(PropertyNode& node)
 {
   auto* array = dynamic_cast<ArrayNode*>(node.value);
 
@@ -187,672 +440,514 @@ auto GraphLoweringPass::collect_strings(
     return;
   }
 
-  for (auto* element : array->elements)
-  {
-    if (auto value = render_string(element))
-    {
-      emit(*std::move(value), element->span);
-    }
-  }
-}
-
-void GraphLoweringPass::visit_property(PropertyNode& node)
-{
-  if (!m_current_target)
-  {
-    return;
-  }
-
-  const auto name       = node.name.view();
-  const auto visibility = node.visibility;
-
   auto* target = m_current_target;
 
-  //
-  // string-array properties accumulate across multiple declarations — this
-  // matches CMake's target_sources / target_include_directories /
-  // target_compile_definitions semantics and lets users split a property by
-  // visibility:
-  //   defines public  [ "EXPORTED" ]
-  //   defines private [ "INTERNAL" ]
-  // The prior `clear()` on sources/include_dirs/defines silently discarded
-  // the earlier declaration; that was inconsistent with how compile_options
-  // and link already behaved.
-  //
-
-  if (name == "sources")
+  for (auto* element : array->elements)
   {
-    collect_strings(node, [target](std::string value, SourceSpan span) -> void
-                    { target->sources.push_back({.path = std::move(value), .span = span}); });
+    //
+    // identifiers wire targets or declared dependencies after the walk, so
+    // forward references and conditionally-declared targets resolve against
+    // the final shell set.
+    //
 
-    return;
-  }
+    if (auto* identifier = dynamic_cast<IdentifierNode*>(element))
+    {
+      m_pending_deps.push_back(PendingDep{.consumer   = target,
+                                          .name       = identifier->name,
+                                          .visibility = node.visibility,
+                                          .span       = element->span});
 
-  if (name == "include_dirs")
-  {
-    collect_strings(node, [target, visibility](std::string value, SourceSpan span) -> void {
-      target->include_dirs.push_back(
-        IncludeDirectory{.path = std::move(value), .visibility = visibility, .span = span});
-    });
+      continue;
+    }
 
-    return;
-  }
+    //
+    // everything else (string literals, interpolated strings) is a raw
+    // system library name.
+    //
 
-  if (name == "defines")
-  {
-    collect_strings(node, [target, visibility](std::string value, SourceSpan span) -> void {
-      target->defines.push_back(
-        Define{.value = std::move(value), .visibility = visibility, .span = span});
-    });
-
-    return;
-  }
-
-  if (name == "compile_options")
-  {
-    collect_strings(node, [target, visibility](std::string value, SourceSpan span) -> void {
-      target->compile_options.push_back(
-        CompileOption{.value = std::move(value), .visibility = visibility, .span = span});
-    });
-
-    return;
-  }
-
-  if (name == "link")
-  {
-    collect_strings(node, [target, visibility](std::string value, SourceSpan span) -> void {
+    if (auto value = m_evaluator.eval_string(element))
+    {
       target->link_libraries.push_back(
-        LinkLibrary{.value = std::move(value), .visibility = visibility, .span = span});
-    });
-
-    return;
-  }
-
-  if (name == "aliases")
-  {
-    collect_strings(node, [target](std::string value, SourceSpan) -> void
-                    { target->aliases.push_back(std::move(value)); });
-
-    return;
-  }
-
-  //
-  // depends takes identifier elements that must resolve to declared targets;
-  // each element goes through target_declaration → BuildTarget lookup.
-  //
-
-  if (name == "depends")
-  {
-    auto* array = dynamic_cast<ArrayNode*>(node.value);
-
-    if (!array)
-    {
-      return;
+        LinkLibrary{.value = *std::move(value), .visibility = node.visibility, .span = element->span});
     }
-
-    for (auto* element : array->elements)
-    {
-      auto* target_node = target_declaration(element);
-
-      if (!target_node)
-      {
-        continue;
-      }
-
-      auto found = m_targets.find(target_node);
-
-      if (found == m_targets.end())
-      {
-        continue;
-      }
-
-      target->dependencies.push_back(
-        Dependency{.target = found->second, .visibility = visibility, .span = element->span});
-    }
-
-    return;
-  }
-
-  //
-  // language-standard scalars (integer-valued, no visibility).
-  //
-
-  auto take_int = [&](std::optional<std::int64_t>& sink) -> void
-  {
-    auto* literal = dynamic_cast<LiteralNode*>(node.value);
-
-    if (!literal || !std::holds_alternative<std::int64_t>(literal->value))
-    {
-      return;
-    }
-
-    sink = std::get<std::int64_t>(literal->value);
-  };
-
-  if (name == "cpp_standard")
-  {
-    take_int(target->cxx_standard);
-
-    return;
-  }
-
-  if (name == "c_standard")
-  {
-    take_int(target->c_standard);
-
-    return;
-  }
-
-  if (name == "fortran_standard")
-  {
-    take_int(target->fortran_standard);
-
-    return;
   }
 }
 
 void GraphLoweringPass::visit_native_block(NativeBlockNode& node)
 {
-  if (!m_current_target)
-  {
-    BuildDirective directive;
-
-    directive.kind  = BuildDirectiveKind::NativeBlock;
-    directive.value = node.code;
-
-    m_graph.directives.push_back(std::move(directive));
-
-    return;
-  }
-
-  m_current_target->native_blocks.push_back(node.code);
-}
-
-void GraphLoweringPass::visit_option(OptionNode& node) { absorb_directive(&node); }
-
-void GraphLoweringPass::visit_variable(VariableNode& node) { absorb_directive(&node); }
-
-void GraphLoweringPass::visit_message(MessageNode& node) { absorb_directive(&node); }
-
-void GraphLoweringPass::visit_conditional(ConditionalNode& node) { absorb_directive(&node); }
-
-void GraphLoweringPass::visit_include(IncludeNode& node) { absorb_directive(&node); }
-
-void GraphLoweringPass::visit_fetch_content(FetchContentNode& node) { absorb_directive(&node); }
-
-void GraphLoweringPass::visit_package(PackageNode& node) { absorb_directive(&node); }
-
-auto GraphLoweringPass::absorb_directive(StatementNode* statement) -> void
-{
-  auto directive = lower_directive(statement);
-
-  if (!directive)
-  {
-    return;
-  }
-
-  if (statement)
-  {
-    directive->span = statement->span;
-  }
-
-  auto& sink = m_current_target ? m_current_target->directives : m_graph.directives;
-
-  sink.push_back(std::move(*directive));
-}
-
-auto GraphLoweringPass::target_declaration(ExpressionNode* expression) -> TargetNode*
-{
-  if (auto* identifier = dynamic_cast<IdentifierNode*>(expression))
-  {
-    if (identifier->resolved_kind != SymbolKind::Target)
-    {
-      return nullptr;
-    }
-
-    return dynamic_cast<TargetNode*>(identifier->resolved_declaration);
-  }
-
-  if (auto* qualified = dynamic_cast<QualifiedIdentifierNode*>(expression))
-  {
-    if (qualified->resolved_kind != SymbolKind::Target)
-    {
-      return nullptr;
-    }
-
-    return dynamic_cast<TargetNode*>(qualified->resolved_declaration);
-  }
-
-  return nullptr;
-}
-
-auto GraphLoweringPass::lower_string_array(ArrayNode* array)
-
-  -> std::vector<std::string>
-{
-  std::vector<std::string> result;
-
-  for (auto* element : array->elements)
-  {
-    if (auto value = render_string(element))
-    {
-      result.push_back(*std::move(value));
-    }
-  }
-
-  return result;
-}
-
-namespace
-{
-
-//
-// CMake `if()` precedence, lowest binding first. Mirrors what cmake-language(7)
-// documents so that wrapping `child.precedence < parent.precedence` in parens
-// gives output that the CMake parser groups the same way Melon's parser did.
-//
-
-enum class CMakeIfPrecedence : int
-{
-  Or         = 0,
-  And        = 1,
-  Not        = 2,
-  Comparison = 3,
-  Atom       = 4,
-};
-
-auto precedence_for(ExpressionNode* expression) -> CMakeIfPrecedence
-{
-  if (auto* binary = dynamic_cast<BinaryOpNode*>(expression))
-  {
-    switch (binary->op)
-    {
-      case BinaryOperator::LogicalOr:
-        return CMakeIfPrecedence::Or;
-      case BinaryOperator::LogicalAnd:
-        return CMakeIfPrecedence::And;
-      case BinaryOperator::Equal:
-      case BinaryOperator::NotEqual:
-      case BinaryOperator::Less:
-      case BinaryOperator::Greater:
-      case BinaryOperator::LessEqual:
-      case BinaryOperator::GreaterEqual:
-        return CMakeIfPrecedence::Comparison;
-    }
-  }
-
-  if (dynamic_cast<UnaryOpNode*>(expression))
-  {
-    return CMakeIfPrecedence::Not;
-  }
-
-  return CMakeIfPrecedence::Atom;
-}
-
-auto binary_operator_to_cmake(BinaryOperator op) -> const char*
-{
-  switch (op)
-  {
-    case BinaryOperator::Equal:
-      return "STREQUAL";
-    case BinaryOperator::Less:
-      return "LESS";
-    case BinaryOperator::Greater:
-      return "GREATER";
-    case BinaryOperator::LessEqual:
-      return "LESS_EQUAL";
-    case BinaryOperator::GreaterEqual:
-      return "GREATER_EQUAL";
-    case BinaryOperator::LogicalAnd:
-      return "AND";
-    case BinaryOperator::LogicalOr:
-      return "OR";
-
-    //
-    // NotEqual is handled out-of-band: CMake has no STRNOTEQUAL, so `a != b`
-    // lowers to `NOT (a STREQUAL b)` rather than a simple infix token.
-    //
-    case BinaryOperator::NotEqual:
-      return "STREQUAL";
-  }
-
-  return "";
-}
-
-} // namespace
-
-auto GraphLoweringPass::expression_to_string(ExpressionNode* expression) -> std::string
-{
-  if (!expression)
-  {
-    return {};
-  }
-
-  if (auto* literal = dynamic_cast<LiteralNode*>(expression))
-  {
-    if (std::holds_alternative<bool>(literal->value))
-    {
-      return std::get<bool>(literal->value) ? "ON" : "OFF";
-    }
-
-    return literal_to_string(*literal);
-  }
-
-  if (auto rendered = render_string(expression))
-  {
-    return *std::move(rendered);
-  }
-
-  if (auto* identifier = dynamic_cast<IdentifierNode*>(expression))
-  {
-    return std::string(identifier->name.view());
-  }
-
-  if (auto* qualified = dynamic_cast<QualifiedIdentifierNode*>(expression))
-  {
-    std::string result;
-
-    for (size_t i = 0; i < qualified->parts.size(); ++i)
-    {
-      if (i != 0)
-      {
-        result += "::";
-      }
-
-      result += qualified->parts[i].view();
-    }
-
-    return result;
-  }
-
-  if (auto* unary = dynamic_cast<UnaryOpNode*>(expression))
-  {
-    auto inner = expression_to_string(unary->operand);
-
-    //
-    // wrap `NOT (...)` when the operand binds looser than NOT so CMake doesn't
-    // re-parse `NOT a AND b` as `(NOT a) AND b` when we meant the opposite.
-    //
-
-    if (precedence_for(unary->operand) < CMakeIfPrecedence::Not)
-    {
-      inner = "(" + inner + ")";
-    }
-
-    return std::string("NOT ") + inner;
-  }
-
-  if (auto* binary = dynamic_cast<BinaryOpNode*>(expression))
-  {
-    const auto self_prec = precedence_for(binary);
-
-    auto wrap_child = [this, self_prec](ExpressionNode* child) -> std::string
-    {
-      auto rendered = expression_to_string(child);
-
-      if (precedence_for(child) < self_prec)
-      {
-        rendered = "(" + rendered + ")";
-      }
-
-      return rendered;
-    };
-
-    const auto left  = wrap_child(binary->left);
-    const auto right = wrap_child(binary->right);
-
-    //
-    // `a != b` has no direct CMake token; emit it as `NOT (a STREQUAL b)` so
-    // we still get a single boolean test the parent expression can compose.
-    // The outer parens guarantee `NOT` only negates this comparison, never
-    // anything to its right.
-    //
-
-    if (binary->op == BinaryOperator::NotEqual)
-    {
-      return "NOT (" + left + " STREQUAL " + right + ")";
-    }
-
-    return left + ' ' + binary_operator_to_cmake(binary->op) + ' ' + right;
-  }
-
-  return {};
-}
-
-auto GraphLoweringPass::lower_directive(StatementNode* statement) -> std::optional<BuildDirective>
-{
-  //
-  // standards properties at project scope (no target context) become CMake
-  // variables. Inside a target body the property is captured directly on the
-  // BuildTarget by visit_property and never reaches this dispatcher.
-  //
-
-  if (!m_current_target)
-  {
-    if (auto* property = dynamic_cast<PropertyNode*>(statement))
-    {
-      const auto name = property->name.view();
-
-      auto cmake_var = [&]() -> std::string_view
-      {
-        if (name == "cpp_standard")
-        {
-          return "CMAKE_CXX_STANDARD";
-        }
-        if (name == "c_standard")
-        {
-          return "CMAKE_C_STANDARD";
-        }
-        if (name == "fortran_standard")
-        {
-          return "CMAKE_Fortran_STANDARD";
-        }
-        return {};
-      }();
-
-      if (!cmake_var.empty())
-      {
-        BuildDirective directive;
-
-        directive.kind  = BuildDirectiveKind::Variable;
-        directive.name  = std::string(cmake_var);
-        directive.value = expression_to_string(property->value);
-
-        return directive;
-      }
-    }
-  }
-
-  //
-  // string-list properties (compile_options / link / defines / include_dirs)
-  // that appear inside a conditional at TARGET scope. Outside conditionals,
-  // visit_property attaches these directly to BuildTarget and the backend
-  // emits them in dedicated calls; here we lower to an inline TargetProperty
-  // directive so the call sits inside the if/endif.
-  //
+  RawBlock block{.backend_tag = std::string(node.backend_tag.view()),
+                 .code        = node.code,
+                 .span        = node.span};
 
   if (m_current_target)
   {
-    if (auto* property = dynamic_cast<PropertyNode*>(statement))
-    {
-      const auto pname = property->name.view();
+    m_current_target->native_blocks.push_back(std::move(block));
 
-      auto cmake_command = [&]() -> std::string_view
-      {
-        if (pname == "compile_options")
-        {
-          return "target_compile_options";
-        }
-        if (pname == "link")
-        {
-          return "target_link_libraries";
-        }
-        if (pname == "defines")
-        {
-          return "target_compile_definitions";
-        }
-        if (pname == "include_dirs")
-        {
-          return "target_include_directories";
-        }
-        return {};
-      }();
-
-      if (!cmake_command.empty())
-      {
-        auto* array = dynamic_cast<ArrayNode*>(property->value);
-
-        if (!array)
-        {
-          return std::nullopt;
-        }
-
-        BuildDirective directive;
-
-        directive.kind        = BuildDirectiveKind::TargetProperty;
-        directive.target_name = std::string(m_current_target->name.view());
-        directive.value       = std::string(cmake_command);
-        directive.visibility  = property->visibility;
-
-        for (auto* element : array->elements)
-        {
-          if (auto rendered = render_string(element))
-          {
-            directive.string_values.push_back(*std::move(rendered));
-          }
-        }
-
-        return directive;
-      }
-    }
+    return;
   }
 
-  if (auto* option = dynamic_cast<OptionNode*>(statement))
-  {
-    BuildDirective directive;
-
-    directive.kind        = BuildDirectiveKind::Option;
-    directive.name        = std::string(option->name.view());
-    directive.value       = expression_to_string(option->default_value);
-    directive.description = option->description;
-
-    return directive;
-  }
-
-  if (auto* variable = dynamic_cast<VariableNode*>(statement))
-  {
-    BuildDirective directive;
-
-    directive.kind  = BuildDirectiveKind::Variable;
-    directive.name  = std::string(variable->name.view());
-    directive.value = expression_to_string(variable->value);
-
-    return directive;
-  }
-
-  if (auto* message = dynamic_cast<MessageNode*>(statement))
-  {
-    BuildDirective directive;
-
-    directive.kind  = BuildDirectiveKind::Message;
-    directive.value = expression_to_string(message->value);
-
-    return directive;
-  }
-
-  if (auto* raw = dynamic_cast<NativeBlockNode*>(statement))
-  {
-    BuildDirective directive;
-
-    directive.kind  = BuildDirectiveKind::NativeBlock;
-    directive.value = raw->code;
-
-    return directive;
-  }
-
-  if (auto* conditional = dynamic_cast<ConditionalNode*>(statement))
-  {
-    BuildDirective directive;
-
-    directive.kind            = BuildDirectiveKind::Conditional;
-    directive.value           = expression_to_string(conditional->condition);
-    directive.then_directives = lower_directives(conditional->then_statements);
-    directive.else_directives = lower_directives(conditional->else_statements);
-
-    return directive;
-  }
-
-  if (auto* include = dynamic_cast<IncludeNode*>(statement))
-  {
-    BuildDirective directive;
-
-    directive.kind  = BuildDirectiveKind::Include;
-    directive.value = expression_to_string(include->path);
-
-    return directive;
-  }
-
-  if (auto* fetch = dynamic_cast<FetchContentNode*>(statement))
-  {
-    BuildDirective directive;
-
-    directive.kind = BuildDirectiveKind::FetchContent;
-    directive.name = std::string(fetch->name.view());
-
-    for (auto* property : fetch->properties)
-    {
-      if (!property)
-      {
-        continue;
-      }
-
-      directive.arguments.push_back(
-        {.key = std::string(property->name.view()), .value = expression_to_string(property->value)});
-    }
-
-    return directive;
-  }
-
-  if (auto* package = dynamic_cast<PackageNode*>(statement))
-  {
-    BuildDirective directive;
-
-    directive.kind = BuildDirectiveKind::Package;
-    directive.name = std::string(package->name.view());
-
-    return directive;
-  }
-
-  return std::nullopt;
+  m_graph.raw_blocks.push_back(std::move(block));
 }
 
-auto GraphLoweringPass::lower_directives(const StatementList& statements)
-  -> std::vector<BuildDirective>
+void GraphLoweringPass::visit_option(OptionNode& node)
 {
-  std::vector<BuildDirective> directives;
+  auto value = m_evaluator.eval(node.default_value);
 
-  for (auto* statement : statements)
+  if (!value)
   {
-    auto directive = lower_directive(statement);
+    return;
+  }
 
-    if (directive)
+  ConfigContext::OptionDecl decl;
+
+  decl.type        = node.option_type;
+  decl.choices     = node.choices;
+  decl.value       = *std::move(value);
+  decl.description = node.description;
+
+  m_config.declare_option(std::string(node.name.view()), std::move(decl), node.span,
+                          m_diagnostics);
+}
+
+void GraphLoweringPass::visit_variable(VariableNode& node)
+{
+  auto value = m_evaluator.eval(node.value);
+
+  if (!value)
+  {
+    return;
+  }
+
+  m_config.set_variable(std::string(node.name.view()), *std::move(value), node.span,
+                        m_diagnostics);
+}
+
+void GraphLoweringPass::visit_message(MessageNode& node)
+{
+  if (auto value = m_evaluator.eval_string(node.value))
+  {
+    m_graph.messages.push_back(*std::move(value));
+  }
+}
+
+void GraphLoweringPass::visit_conditional(ConditionalNode& node)
+{
+  auto condition = m_evaluator.eval_condition(node.condition);
+
+  if (!condition)
+  {
+    return;
+  }
+
+  //
+  // resolve mode: only the taken branch lowers. The other branch is dead
+  // source, on every backend.
+  //
+
+  if (*condition)
+  {
+    walk(node.then_statements);
+  }
+  else
+  {
+    walk(node.else_statements);
+  }
+}
+
+void GraphLoweringPass::resolve_dependency_node(DependencyNode& node)
+{
+  auto* dependency  = m_context.make<ExternalDependency>();
+
+  dependency->name               = std::string(node.symbol_name.view());
+  dependency->package            = node.package;
+  dependency->required           = node.required;
+  dependency->version_constraint = node.version_constraint;
+  dependency->components         = node.components;
+  dependency->links              = node.links;
+  dependency->span               = node.span;
+
+  if (node.fetch)
+  {
+    dependency->fetched    = true;
+    dependency->fetch_git  = node.fetch->git;
+    dependency->fetch_url  = node.fetch->url;
+    dependency->fetch_tag  = node.fetch->tag;
+    dependency->fetch_hash = node.fetch->hash;
+
+    if (!dependency->fetch_git.empty())
     {
       //
-      // populate the originating-source span uniformly here rather than in
-      // every per-statement branch of lower_directive. Backends use this for
-      // attribution when they cannot fully express a construct.
+      // fetched sources live under <project-root>/.melon/deps/<name>
       //
 
-      if (statement)
-      {
-        directive->span = statement->span;
-      }
+      const auto dest = m_units->front().dir / ".melon" / "deps" / dependency->name;
 
-      directives.push_back(std::move(*directive));
+      std::string error;
+
+      if (m_config.probes().git_fetch(dependency->fetch_git, dependency->fetch_tag, dest, error))
+      {
+        dependency->found      = true;
+        dependency->source_dir = dest.generic_string();
+      }
+      else
+      {
+        emit_error(DiagnosticCode::FetchFailed, node.fetch->span,
+                   "failed to fetch '" + dependency->package + "'", error);
+      }
+    }
+    else
+    {
+      emit_error(DiagnosticCode::FetchFailed, node.fetch->span,
+                 "url fetch is not supported yet; use git",
+                 "fetch { git \"...\" tag \"...\" }");
+    }
+  }
+  else
+  {
+    //
+    // system dependency: probe via pkg-config. Meta backends re-discover at
+    // configure time (find_package); the probe feeds `.found` conditions and
+    // lower backends.
+    //
+
+    auto& probes = m_config.probes();
+
+    dependency->found = probes.pkg_config_exists(dependency->package);
+
+    if (dependency->found)
+    {
+      dependency->version   = probes.pkg_config_modversion(dependency->package);
+      dependency->cflags    = probes.pkg_config_cflags(dependency->package);
+      dependency->libraries = probes.pkg_config_libs(dependency->package);
+
+      //
+      // version constraint check: <op><version> with op one of
+      // >= <= == > <. Checked against the pkg-config-discovered version.
+      //
+
+      if (dependency->version_constraint && !dependency->version.empty())
+      {
+        const auto& constraint = *dependency->version_constraint;
+
+        size_t op_len = 0;
+
+        BinaryOperator op = BinaryOperator::Equal;
+
+        if (constraint.starts_with(">="))
+        {
+          op     = BinaryOperator::GreaterEqual;
+          op_len = 2;
+        }
+        else if (constraint.starts_with("<="))
+        {
+          op     = BinaryOperator::LessEqual;
+          op_len = 2;
+        }
+        else if (constraint.starts_with("=="))
+        {
+          op     = BinaryOperator::Equal;
+          op_len = 2;
+        }
+        else if (constraint.starts_with(">"))
+        {
+          op     = BinaryOperator::Greater;
+          op_len = 1;
+        }
+        else if (constraint.starts_with("<"))
+        {
+          op     = BinaryOperator::Less;
+          op_len = 1;
+        }
+
+        if (op_len != 0)
+        {
+          const auto wanted = constraint.substr(op_len);
+
+          const auto ordering = value_compare(Value{dependency->version}, Value{wanted});
+
+          bool satisfied = true;
+
+          if (ordering)
+          {
+            switch (op)
+            {
+              case BinaryOperator::GreaterEqual:
+                satisfied = *ordering >= 0;
+                break;
+              case BinaryOperator::LessEqual:
+                satisfied = *ordering <= 0;
+                break;
+              case BinaryOperator::Equal:
+                satisfied = *ordering == 0;
+                break;
+              case BinaryOperator::Greater:
+                satisfied = *ordering > 0;
+                break;
+              case BinaryOperator::Less:
+                satisfied = *ordering < 0;
+                break;
+              default:
+                break;
+            }
+          }
+
+          if (!satisfied)
+          {
+            if (dependency->required)
+            {
+              emit_error(DiagnosticCode::DependencyVersionMismatch, node.span,
+                         "dependency '" + dependency->package + "' version " +
+                           dependency->version + " does not satisfy '" + constraint + "'",
+                         "upgrade the system package or relax the constraint");
+            }
+            else
+            {
+              dependency->found = false;
+            }
+          }
+        }
+      }
     }
   }
 
-  return directives;
+  m_graph.dependencies.push_back(dependency);
+
+  m_dependency_by_name[dependency->name] = dependency;
+
+  m_config.set_dependency_found(dependency->name, dependency->found);
+}
+
+void GraphLoweringPass::visit_dependency(DependencyNode& node)
+{
+  resolve_dependency_node(node);
+}
+
+void GraphLoweringPass::visit_generate(GenerateNode& node)
+{
+  auto inputs  = m_evaluator.eval_string_array(node.inputs);
+  auto outputs = m_evaluator.eval_string_array(node.outputs);
+
+  if (!inputs || !outputs)
+  {
+    return;
+  }
+
+  auto* rule = m_context.make<GenerateRule>();
+
+  rule->name     = std::string(node.name.view());
+  rule->inputs   = *std::move(inputs);
+  rule->outputs  = *outputs;
+  rule->root_dir = m_current_dir;
+  rule->span     = node.span;
+
+  //
+  // command interpolation with ${inputs}/${outputs[N]} in scope
+  //
+
+  std::unordered_map<std::string, Value> local_values;
+
+  local_values.emplace("inputs", Value{rule->inputs});
+  local_values.emplace("outputs", Value{rule->outputs});
+
+  m_evaluator.set_local_values(&local_values);
+
+  auto command = m_evaluator.eval_string(node.command);
+
+  m_evaluator.set_local_values(nullptr);
+
+  if (!command)
+  {
+    return;
+  }
+
+  rule->command = *std::move(command);
+
+  m_graph.generates.push_back(rule);
+
+  m_config.set_generate_outputs(rule->name, rule->outputs);
+
+  for (const auto& output : rule->outputs)
+  {
+    m_generate_outputs[output] = rule;
+  }
+}
+
+void GraphLoweringPass::visit_test(TestNode& node)
+{
+  if (!node.run_target)
+  {
+    return;
+  }
+
+  TestCase test;
+
+  test.name = std::string(node.name.view());
+  test.span = node.span;
+
+  if (node.timeout)
+  {
+    test.timeout = *node.timeout;
+  }
+
+  if (node.args)
+  {
+    if (auto args = m_evaluator.eval_string_array(node.args))
+    {
+      test.args = *std::move(args);
+    }
+  }
+
+  m_graph.tests.push_back(std::move(test));
+
+  m_pending_tests.push_back(PendingTest{.test        = &m_graph.tests.back(),
+                                        .target_name = node.run_target->name,
+                                        .span        = node.run_target->span});
+}
+
+void GraphLoweringPass::visit_subdir(SubdirNode& node)
+{
+  const auto& unit = (*m_units)[m_current_unit];
+
+  if (!unit.children)
+  {
+    return;
+  }
+
+  const auto found = unit.children->find(&node);
+
+  if (found == unit.children->end())
+  {
+    //
+    // the child failed to load; the pipeline already reported it
+    //
+
+    return;
+  }
+
+  const auto  previous_unit = m_current_unit;
+  const auto  previous_dir  = m_current_dir;
+
+  m_current_unit = found->second;
+  m_current_dir  = (*m_units)[m_current_unit].dir;
+
+  walk((*m_units)[m_current_unit].unit->statements);
+
+  m_current_unit = previous_unit;
+  m_current_dir  = previous_dir;
+}
+
+void GraphLoweringPass::visit_install_headers(InstallHeadersNode& node)
+{
+  auto files = m_evaluator.eval_string_array(node.files);
+
+  if (!files)
+  {
+    return;
+  }
+
+  InstallRule rule;
+
+  rule.kind     = InstallKind::Headers;
+  rule.files    = *std::move(files);
+  rule.root_dir = m_current_dir;
+  rule.span     = node.span;
+
+  m_graph.installs.push_back(std::move(rule));
+}
+
+void GraphLoweringPass::visit_install_data(InstallDataNode& node)
+{
+  auto files = m_evaluator.eval_string_array(node.files);
+
+  if (!files)
+  {
+    return;
+  }
+
+  InstallRule rule;
+
+  rule.kind     = InstallKind::Data;
+  rule.files    = *std::move(files);
+  rule.dir      = node.dir;
+  rule.root_dir = m_current_dir;
+  rule.span     = node.span;
+
+  m_graph.installs.push_back(std::move(rule));
+}
+
+void GraphLoweringPass::wire_pending()
+{
+  for (const auto& pending : m_pending_deps)
+  {
+    if (const auto target = m_target_by_name.find(std::string(pending.name.view()));
+        target != m_target_by_name.end())
+    {
+      pending.consumer->dependencies.push_back(Dependency{
+        .target = target->second, .visibility = pending.visibility, .span = pending.span});
+
+      continue;
+    }
+
+    if (const auto dependency = m_dependency_by_name.find(std::string(pending.name.view()));
+        dependency != m_dependency_by_name.end())
+    {
+      pending.consumer->external_dependencies.push_back(ExternalDependencyRef{
+        .dependency = dependency->second, .visibility = pending.visibility, .span = pending.span});
+
+      continue;
+    }
+
+    emit_error(DiagnosticCode::InvalidIdentifierReference, pending.span,
+               "'" + std::string(pending.name.view()) + "' is not part of this configuration",
+               "the target or dependency it names was excluded by a configure-time condition");
+  }
+
+  for (const auto& pending : m_pending_tests)
+  {
+    if (const auto target = m_target_by_name.find(std::string(pending.target_name.view()));
+        target != m_target_by_name.end())
+    {
+      pending.test->run = target->second;
+
+      continue;
+    }
+
+    emit_error(DiagnosticCode::InvalidIdentifierReference, pending.span,
+               "test target '" + std::string(pending.target_name.view()) +
+                 "' is not part of this configuration",
+               "run names an executable target");
+  }
+}
+
+void GraphLoweringPass::apply_project_defaults()
+{
+  for (auto* target : m_graph.targets)
+  {
+    if (target->type == TargetType::Interface)
+    {
+      continue;
+    }
+
+    if (!target->cxx_standard && m_graph.default_cpp_std)
+    {
+      target->cxx_standard = m_graph.default_cpp_std;
+    }
+
+    if (!target->c_standard && m_graph.default_c_std)
+    {
+      target->c_standard = m_graph.default_c_std;
+    }
+
+    if (!target->fortran_standard && m_graph.default_fortran_std)
+    {
+      target->fortran_standard = m_graph.default_fortran_std;
+    }
+
+    if (!target->pic && target->type != TargetType::Interface)
+    {
+      target->pic = m_graph.default_pic;
+    }
+  }
 }
 
 } // namespace Melon

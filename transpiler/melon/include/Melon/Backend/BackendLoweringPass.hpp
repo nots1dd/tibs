@@ -26,6 +26,10 @@ private:
   BackendGraph m_graph;
 
   std::unordered_map<BuildTarget*, BackendTarget*> m_targets;
+
+  std::unordered_map<const ExternalDependency*, size_t> m_dependency_index;
+
+  std::unordered_map<const GenerateRule*, size_t> m_generate_index;
 };
 
 } // namespace Melon

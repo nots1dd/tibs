@@ -1,7 +1,5 @@
 #pragma once
 
-#include <unordered_map>
-
 #include <Melon/Sema/Scope.hpp>
 #include <Melon/Sema/Symbol.hpp>
 #include <Melon/Support/InternedString.hpp>
@@ -19,8 +17,6 @@ public:
   auto lookup(InternedString name) -> Symbol*;
 
   auto lookup_local(InternedString name) -> Symbol*;
-
-  auto lookup_qualified(const std::vector<InternedString>& parts) -> Symbol*;
 
   auto global_scope() -> Scope&;
 

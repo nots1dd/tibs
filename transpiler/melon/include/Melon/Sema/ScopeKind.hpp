@@ -7,7 +7,6 @@ enum class ScopeKind
 {
   Global,
   Project,
-  Namespace,
   Target
 };
 

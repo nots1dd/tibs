@@ -149,8 +149,7 @@ constexpr std::size_t kVerbColumn = 12;
 inline auto emit(std::string_view lead, const char* glyph, std::string_view verb,
                  std::string_view message, const char* accent) -> void
 {
-  const std::size_t width = std::string(verb).size();
-  const std::size_t pad   = width < kVerbColumn ? kVerbColumn - width : 1;
+  const std::size_t pad = verb.size() < kVerbColumn ? kVerbColumn - verb.size() : 1;
 
   std::cerr << "  " << lead << paint(accent, glyph) << ' ' << paint(accent, verb)
             << std::string(pad, ' ') << message << '\n';

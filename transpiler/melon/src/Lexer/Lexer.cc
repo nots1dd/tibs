@@ -17,7 +17,6 @@ static const std::unordered_map<std::string, TokenType> KEYWORDS = {
   {"executable", TokenType::KeywordExecutable},
   {"static_library", TokenType::KeywordStaticLibrary},
   {"shared_library", TokenType::KeywordSharedLibrary},
-  {"namespace", TokenType::KeywordNamespace},
   {"public", TokenType::KeywordPublic},
   {"private", TokenType::KeywordPrivate},
   {"interface", TokenType::KeywordInterface},
@@ -27,9 +26,13 @@ static const std::unordered_map<std::string, TokenType> KEYWORDS = {
   {"option", TokenType::KeywordOption},
   {"let", TokenType::KeywordLet},
   {"message", TokenType::KeywordMessage},
-  {"include", TokenType::KeywordInclude},
-  {"fetch_content", TokenType::KeywordFetchContent},
-  {"package", TokenType::KeywordPackage},
+  {"dependency", TokenType::KeywordDependency},
+  {"check", TokenType::KeywordCheck},
+  {"generate", TokenType::KeywordGenerate},
+  {"test", TokenType::KeywordTest},
+  {"subdir", TokenType::KeywordSubdir},
+  {"install_headers", TokenType::KeywordInstallHeaders},
+  {"install_data", TokenType::KeywordInstallData},
   {"true", TokenType::KeywordTrue},
   {"false", TokenType::KeywordFalse},
   {"and", TokenType::KeywordAnd},
@@ -96,21 +99,19 @@ auto Lexer::tokenize() -> std::vector<Token>
         break;
 
       case ':':
-      {
-        if (peek(1) == ':')
-        {
-          advance();
-          advance();
-          tokens.push_back(make_token(TokenType::ColonColon, "::"));
-          break;
-        }
-        else
-        {
-          advance();
-          tokens.push_back(make_token(TokenType::Colon, ":"));
-        }
+        advance();
+        tokens.push_back(make_token(TokenType::Colon, ":"));
         break;
-      }
+
+      case '.':
+        advance();
+        tokens.push_back(make_token(TokenType::Dot, "."));
+        break;
+
+      case '+':
+        advance();
+        tokens.push_back(make_token(TokenType::Plus, "+"));
+        break;
 
       case '=':
         if (peek(1) == '=')
@@ -248,6 +249,21 @@ auto Lexer::tokenize() -> std::vector<Token>
           if (token.type == TokenType::KeywordRaw)
           {
             skip_whitespace();
+
+            //
+            // v2: `raw <backend-tag> { ... }`. The tag lexes as an ordinary
+            // identifier token; the parser validates it. A `{` immediately
+            // after `raw` (v1 style, no tag) still lexes the block so the
+            // parser can emit a targeted "missing backend tag" diagnostic
+            // instead of a generic parse error.
+            //
+
+            if (!is_at_end() && is_identifier_start(peek()))
+            {
+              tokens.push_back(lex_identifier());
+
+              skip_whitespace();
+            }
 
             if (!is_at_end() && peek() == '{')
             {
@@ -456,12 +472,22 @@ auto Lexer::lex_string() -> Token
           value += '"';
           break;
 
+        case '$':
+          //
+          // keep both bytes: the parser's interpolation splitter needs to
+          // distinguish `\$` (literal) from `${` (interpolation) and turns
+          // `\$` into a plain '$' itself.
+          //
+          value += '\\';
+          value += '$';
+          break;
+
         default:
         {
           emit(DiagnosticBuilder(DiagnosticSeverity::Error, DiagnosticCode::InvalidEscapeSequence)
                  .primary({.begin = current_location(), .end = current_location()},
                           "invalid escape '\\" + std::string(1, escaped) + "'")
-                 .help(R"(valid escapes are: \n, \t, \r, \\, \")")
+                 .help(R"(valid escapes are: \n, \t, \r, \\, \", \$)")
                  .build());
 
           value += escaped;

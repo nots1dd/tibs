@@ -3,46 +3,90 @@
 namespace Melon
 {
 
+namespace
+{
+
+auto string_array(StringInterner& interner, std::string_view name, bool visibility = false)
+  -> PropertySchema
+{
+  return {.name               = interner.intern(name),
+          .type               = SemanticType::String,
+          .array              = true,
+          .supports_visibility = visibility,
+          .scope              = PropertyScope::Target};
+}
+
+} // namespace
+
 BuiltinProperties::BuiltinProperties(StringInterner& interner)
 {
-  m_schemas.push_back(
-    {.name = interner.intern("sources"), .type = SemanticType::String, .array = true});
-
-  m_schemas.push_back({.name                 = interner.intern("depends"),
-                       .type                 = SemanticType::Identifier,
-                       .array                = true,
-                       .requires_symbol_kind = true,
-                       .symbol_kind          = SymbolKind::Target});
-
-  m_schemas.push_back(
-    {.name = interner.intern("include_dirs"), .type = SemanticType::String, .array = true});
-
-  m_schemas.push_back(
-    {.name = interner.intern("defines"), .type = SemanticType::String, .array = true});
-
-  m_schemas.push_back(
-    {.name = interner.intern("compile_options"), .type = SemanticType::String, .array = true});
-
-  m_schemas.push_back(
-    {.name = interner.intern("link"), .type = SemanticType::String, .array = true});
-
-  m_schemas.push_back(
-    {.name = interner.intern("aliases"), .type = SemanticType::String, .array = true});
-
   //
-  // language-standard scalars. CMake stores them as numbers, so the schema
-  // type is Number rather than String. `array = false` keeps the parser/
-  // validator from accepting `cpp_standard [ 23 ]`.
+  // target-scope properties
   //
 
-  m_schemas.push_back(
-    {.name = interner.intern("cpp_standard"), .type = SemanticType::Number, .array = false});
+  m_schemas.push_back(string_array(interner, "sources"));
 
-  m_schemas.push_back(
-    {.name = interner.intern("c_standard"), .type = SemanticType::Number, .array = false});
+  m_schemas.push_back(string_array(interner, "include_dirs", true));
 
-  m_schemas.push_back(
-    {.name = interner.intern("fortran_standard"), .type = SemanticType::Number, .array = false});
+  m_schemas.push_back(string_array(interner, "defines", true));
+
+  m_schemas.push_back(string_array(interner, "compile_options", true));
+
+  m_schemas.push_back(string_array(interner, "link_options", true));
+
+  //
+  // deps mixes target / dependency identifiers with raw system-library
+  // strings, so element validation is per-element (SemanticType::Any).
+  //
+
+  m_schemas.push_back({.name                = interner.intern("deps"),
+                       .type                = SemanticType::Any,
+                       .array               = true,
+                       .supports_visibility = true,
+                       .scope               = PropertyScope::Target});
+
+  m_schemas.push_back(string_array(interner, "aliases"));
+
+  m_schemas.push_back({.name  = interner.intern("output_name"),
+                       .type  = SemanticType::String,
+                       .array = false,
+                       .scope = PropertyScope::Target});
+
+  m_schemas.push_back({.name  = interner.intern("install"),
+                       .type  = SemanticType::Boolean,
+                       .array = false,
+                       .scope = PropertyScope::Target});
+
+  //
+  // shared project/target defaults
+  //
+
+  for (auto name : {"c_std", "cpp_std", "fortran_std"})
+  {
+    m_schemas.push_back({.name  = interner.intern(name),
+                         .type  = SemanticType::Number,
+                         .array = false,
+                         .scope = PropertyScope::ProjectAndTarget});
+  }
+
+  m_schemas.push_back({.name  = interner.intern("pic"),
+                       .type  = SemanticType::Boolean,
+                       .array = false,
+                       .scope = PropertyScope::ProjectAndTarget});
+
+  //
+  // project-scope properties
+  //
+
+  m_schemas.push_back({.name  = interner.intern("version"),
+                       .type  = SemanticType::String,
+                       .array = false,
+                       .scope = PropertyScope::Project});
+
+  m_schemas.push_back({.name  = interner.intern("languages"),
+                       .type  = SemanticType::Identifier,
+                       .array = true,
+                       .scope = PropertyScope::Project});
 }
 
 auto BuiltinProperties::schemas() const -> const std::vector<PropertySchema>& { return m_schemas; }

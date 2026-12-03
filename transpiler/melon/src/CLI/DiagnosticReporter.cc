@@ -52,7 +52,20 @@ auto DiagnosticReporter::render_syntax(std::ostream& stream, const FrontendResul
                                        const DiagnosticFilter&        filter)
   -> DiagnosticReportSummary
 {
-  return render_each(stream, result.diagnostics, result.source_manager, options, filter);
+  auto summary = render_each(stream, result.diagnostics, result.source_manager, options, filter);
+
+  //
+  // subdir children render against their own source managers
+  //
+
+  for (const auto& child : result.children)
+  {
+    const auto child_summary = render_syntax(stream, *child, options, filter);
+
+    summary.had_errors = summary.had_errors || child_summary.had_errors;
+  }
+
+  return summary;
 }
 
 auto DiagnosticReporter::render_semantic(std::ostream& stream, const FrontendResult& result,
@@ -60,7 +73,17 @@ auto DiagnosticReporter::render_semantic(std::ostream& stream, const FrontendRes
                                          const DiagnosticFilter&        filter)
   -> DiagnosticReportSummary
 {
-  return render_each(stream, result.semantic_diagnostics, result.source_manager, options, filter);
+  auto summary =
+    render_each(stream, result.semantic_diagnostics, result.source_manager, options, filter);
+
+  for (const auto& child : result.children)
+  {
+    const auto child_summary = render_semantic(stream, *child, options, filter);
+
+    summary.had_errors = summary.had_errors || child_summary.had_errors;
+  }
+
+  return summary;
 }
 
 auto DiagnosticReporter::render_all(std::ostream& stream, const FrontendResult& result,

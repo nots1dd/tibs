@@ -1,7 +1,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <Melon/AST/ASTContext.hpp>
-#include <Melon/AST/BuildDirectiveNodes.hpp>
+#include <Melon/AST/DeclarationNodes.hpp>
 #include <Melon/AST/ProjectNode.hpp>
 #include <Melon/Lexer/Lexer.hpp>
 #include <Melon/Parser/Parser.hpp>
@@ -10,7 +10,7 @@ TEST_CASE("portable build directives parse")
 {
   const std::string source = R"(
     project "app" {
-      option enable_tests = true "Enable tests"
+      option enable_tests : bool = true "Enable tests"
       let build_mode = "Debug"
       message "configuring app"
 

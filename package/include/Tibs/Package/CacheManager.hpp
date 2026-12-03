@@ -68,6 +68,8 @@ public:
   //
   // Find a cached, on-disk, CMake-buildable package by dependency name. Used to
   // prefer a tibs-managed copy over a system find_package for the same name.
+  // When several commits of the same package are cached, the most recently
+  // used wins, so the choice is deterministic.
   //
   [[nodiscard]] static auto find_by_name(const std::string& name) -> std::optional<CacheEntry>;
 

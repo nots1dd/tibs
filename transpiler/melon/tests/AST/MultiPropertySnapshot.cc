@@ -10,7 +10,7 @@ TEST_CASE("multiple property snapshot")
     R"(
             executable "app" {
 
-                cpp_standard 23
+                cpp_std 23
 
                 unity_build true
 
@@ -33,7 +33,7 @@ TEST_CASE("multiple property snapshot")
 
   const std::string expected =
     R"(Target("app")
-  Property("cpp_standard")
+  Property("cpp_std")
     integer("23")
   Property("unity_build")
     boolean("true")

@@ -1,63 +1,51 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <Melon/CLI/FrontendPipeline.hpp>
-#include <Melon/Graph/BuildDirective.hpp>
 
-namespace
-{
-
-auto count_native_directives(const std::vector<Melon::BuildDirective>& directives) -> size_t
-{
-  size_t count = 0;
-  for (const auto& directive : directives)
-  {
-    if (directive.kind == Melon::BuildDirectiveKind::NativeBlock)
-    {
-      ++count;
-    }
-  }
-  return count;
-}
-
-} // namespace
-
-TEST_CASE("graph lowering preserves preprocessed code for project-level raw blocks")
+TEST_CASE("graph lowering keeps project-level raw blocks with their backend tag")
 {
   const std::string source = R"(
     project "demo" {
-      raw {
-        @WS:2
-            set(GLOBAL_A 1)
-            set(GLOBAL_B 2)
+      raw cmake {
+        set(GLOBAL_A 1)
+        set(GLOBAL_B 2)
       }
     }
   )";
 
   auto result = Melon::FrontendPipeline::graph_source("graph-rawblock.melon", source);
 
-  REQUIRE(result.success);
-  REQUIRE(result.semantic_diagnostics.empty());
+  //
+  // sources do not exist on disk here; tolerate the filesystem checks and
+  // fail on every other error.
+  //
 
-  const auto& directives = result.build_graph.directives;
-  REQUIRE(count_native_directives(directives) == 1);
-
-  const Melon::BuildDirective* native = nullptr;
-  for (const auto& directive : directives)
+  for (const auto& diagnostic : result.semantic_diagnostics)
   {
-    if (directive.kind == Melon::BuildDirectiveKind::NativeBlock)
+    if (diagnostic.severity == Melon::DiagnosticSeverity::Error &&
+        diagnostic.code != Melon::DiagnosticCode::MissingSourceFile &&
+        diagnostic.code != Melon::DiagnosticCode::InvalidIncludeDirectory)
     {
-      native = &directive;
-      break;
+      FAIL("unexpected error diagnostic");
     }
   }
-  REQUIRE(native != nullptr);
+  for (const auto& diagnostic : result.semantic_diagnostics)
+  {
+    if (diagnostic.severity == Melon::DiagnosticSeverity::Error &&
+        diagnostic.code != Melon::DiagnosticCode::MissingSourceFile &&
+        diagnostic.code != Melon::DiagnosticCode::InvalidIncludeDirectory)
+    {
+      FAIL("unexpected error diagnostic");
+    }
+  }
 
-  //
-  // @WS:2 was sticky, so both set(...) lines should be reindented to 2 spaces
-  //
-  REQUIRE(native->value.find("\n  set(GLOBAL_A 1)") != std::string::npos);
-  REQUIRE(native->value.find("\n  set(GLOBAL_B 2)") != std::string::npos);
-  REQUIRE(native->value.find("@WS") == std::string::npos);
+  REQUIRE(result.build_graph.raw_blocks.size() == 1);
+
+  const auto& block = result.build_graph.raw_blocks[0];
+
+  REQUIRE(block.backend_tag == "cmake");
+  REQUIRE(block.code.find("set(GLOBAL_A 1)") != std::string::npos);
+  REQUIRE(block.code.find("set(GLOBAL_B 2)") != std::string::npos);
 }
 
 TEST_CASE("graph lowering attaches target-level raw blocks to BuildTarget.native_blocks")
@@ -65,11 +53,10 @@ TEST_CASE("graph lowering attaches target-level raw blocks to BuildTarget.native
   const std::string source = R"(
     project "demo" {
       executable "app" {
-        raw {
-          @WS:4
-              target_compile_definitions(app PRIVATE FOO=1)
-          @LINT:disable C9999
-              target_link_libraries(app PRIVATE m)
+        sources ["main.cpp"]
+
+        raw cmake {
+          target_compile_definitions(app PRIVATE FOO=1)
         }
       }
     }
@@ -77,57 +64,86 @@ TEST_CASE("graph lowering attaches target-level raw blocks to BuildTarget.native
 
   auto result = Melon::FrontendPipeline::graph_source("graph-target-rawblock.melon", source);
 
-  REQUIRE(result.success);
-  REQUIRE(result.semantic_diagnostics.empty());
+  //
+  // sources do not exist on disk here; tolerate the filesystem checks and
+  // fail on every other error.
+  //
+
+  for (const auto& diagnostic : result.semantic_diagnostics)
+  {
+    if (diagnostic.severity == Melon::DiagnosticSeverity::Error &&
+        diagnostic.code != Melon::DiagnosticCode::MissingSourceFile &&
+        diagnostic.code != Melon::DiagnosticCode::InvalidIncludeDirectory)
+    {
+      FAIL("unexpected error diagnostic");
+    }
+  }
+  for (const auto& diagnostic : result.semantic_diagnostics)
+  {
+    if (diagnostic.severity == Melon::DiagnosticSeverity::Error &&
+        diagnostic.code != Melon::DiagnosticCode::MissingSourceFile &&
+        diagnostic.code != Melon::DiagnosticCode::InvalidIncludeDirectory)
+    {
+      FAIL("unexpected error diagnostic");
+    }
+  }
 
   REQUIRE(result.build_graph.targets.size() == 1);
   const auto* target = result.build_graph.targets[0];
   REQUIRE(target != nullptr);
 
   REQUIRE(target->native_blocks.size() == 1);
-  const auto& block = target->native_blocks[0];
-
-  REQUIRE(block.find("\n    target_compile_definitions(app PRIVATE FOO=1)") !=
+  REQUIRE(target->native_blocks[0].backend_tag == "cmake");
+  REQUIRE(target->native_blocks[0].code.find("target_compile_definitions(app PRIVATE FOO=1)") !=
           std::string::npos);
-  REQUIRE(block.find("# cmake-lint: disable=C9999") != std::string::npos);
-  REQUIRE(block.find("\n    target_link_libraries(app PRIVATE m)") != std::string::npos);
-  REQUIRE(block.find("@WS") == std::string::npos);
-  REQUIRE(block.find("@LINT") == std::string::npos);
 }
 
-TEST_CASE("graph lowering preserves multiple distinct raw blocks in declaration order")
+TEST_CASE("graph lowering preserves multiple raw blocks in declaration order, all tags")
 {
   const std::string source = R"(
     project "demo" {
-      raw {
+      raw cmake {
         set(FIRST 1)
       }
-      raw {
-        set(SECOND 2)
+      raw ninja {
+        # ninja-only pool
+        pool heavy
       }
-      raw {
-        @WS:0
-            set(THIRD 3)
+      raw cmake {
+        set(THIRD 3)
       }
     }
   )";
 
   auto result = Melon::FrontendPipeline::graph_source("graph-multi-rawblock.melon", source);
 
-  REQUIRE(result.success);
-  REQUIRE(result.semantic_diagnostics.empty());
+  //
+  // sources do not exist on disk here; tolerate the filesystem checks and
+  // fail on every other error.
+  //
 
-  std::vector<std::string> native_values;
-  for (const auto& directive : result.build_graph.directives)
+  for (const auto& diagnostic : result.semantic_diagnostics)
   {
-    if (directive.kind == Melon::BuildDirectiveKind::NativeBlock)
+    if (diagnostic.severity == Melon::DiagnosticSeverity::Error &&
+        diagnostic.code != Melon::DiagnosticCode::MissingSourceFile &&
+        diagnostic.code != Melon::DiagnosticCode::InvalidIncludeDirectory)
     {
-      native_values.push_back(directive.value);
+      FAIL("unexpected error diagnostic");
+    }
+  }
+  for (const auto& diagnostic : result.semantic_diagnostics)
+  {
+    if (diagnostic.severity == Melon::DiagnosticSeverity::Error &&
+        diagnostic.code != Melon::DiagnosticCode::MissingSourceFile &&
+        diagnostic.code != Melon::DiagnosticCode::InvalidIncludeDirectory)
+    {
+      FAIL("unexpected error diagnostic");
     }
   }
 
-  REQUIRE(native_values.size() == 3);
-  REQUIRE(native_values[0].find("set(FIRST 1)") != std::string::npos);
-  REQUIRE(native_values[1].find("set(SECOND 2)") != std::string::npos);
-  REQUIRE(native_values[2].find("\nset(THIRD 3)") != std::string::npos);
+  REQUIRE(result.build_graph.raw_blocks.size() == 3);
+  REQUIRE(result.build_graph.raw_blocks[0].code.find("set(FIRST 1)") != std::string::npos);
+  REQUIRE(result.build_graph.raw_blocks[1].backend_tag == "ninja");
+  REQUIRE(result.build_graph.raw_blocks[1].code.find("pool heavy") != std::string::npos);
+  REQUIRE(result.build_graph.raw_blocks[2].code.find("set(THIRD 3)") != std::string::npos);
 }

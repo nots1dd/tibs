@@ -19,6 +19,30 @@ auto quote(const std::filesystem::path& path) -> std::string
 }
 
 //
+// How a dep's source path is written into the prelude: relative to the project
+// root when it lives inside the tree (vendored deps, in-tree path deps), so a
+// committed prelude works on other machines; the absolute path otherwise
+// (global-cache checkouts, outside path deps).
+//
+auto display_path(const std::filesystem::path& path, const std::filesystem::path& root)
+  -> std::filesystem::path
+{
+  if (root.empty())
+  {
+    return path;
+  }
+
+  const auto relative = path.lexically_relative(root);
+
+  if (relative.empty() || relative.native().starts_with(".."))
+  {
+    return path;
+  }
+
+  return relative;
+}
+
+//
 // Best-effort discovery of a dependency's public header roots. Most C/C++ libs
 // keep them under include/ (or single_include/, inc/); a lib whose headers sit
 // at the repo root falls back to the root itself. This is what lets a consumer
@@ -57,7 +81,8 @@ auto detect_include_dirs(const std::filesystem::path& source)
 // makes a dependency's headers resolve without the consumer having to wire up an
 // explicit link to the dep's CMake target.
 //
-auto emit_include_dirs(std::ostream& out, const std::vector<std::filesystem::path>& dirs) -> void
+auto emit_include_dirs(std::ostream& out, const std::vector<std::filesystem::path>& dirs,
+                       const std::filesystem::path& root) -> void
 {
   if (dirs.empty())
   {
@@ -67,7 +92,7 @@ auto emit_include_dirs(std::ostream& out, const std::vector<std::filesystem::pat
   out << "include_directories(SYSTEM";
   for (const auto& dir : dirs)
   {
-    out << "\n    " << quote(dir);
+    out << "\n    " << quote(display_path(dir, root));
   }
   out << "\n)\n";
 }
@@ -78,7 +103,8 @@ auto emit_include_dirs(std::ostream& out, const std::vector<std::filesystem::pat
 // CMake forbids it as a real target name, so we create a concrete target and an
 // ALIAS.
 //
-auto emit_header_only(std::ostream& out, const ResolvedDependency& dep) -> void
+auto emit_header_only(std::ostream& out, const ResolvedDependency& dep,
+                      const std::filesystem::path& root) -> void
 {
   const auto concrete = dep.name + "_tibs_iface";
 
@@ -86,7 +112,8 @@ auto emit_header_only(std::ostream& out, const ResolvedDependency& dep) -> void
 
   for (const auto& dir : detect_include_dirs(dep.source_path))
   {
-    out << "target_include_directories(" << concrete << " INTERFACE " << quote(dir) << ")\n";
+    out << "target_include_directories(" << concrete << " INTERFACE "
+        << quote(display_path(dir, root)) << ")\n";
   }
 
   if (!dep.link_target.empty() && dep.link_target != concrete)
@@ -95,7 +122,8 @@ auto emit_header_only(std::ostream& out, const ResolvedDependency& dep) -> void
   }
 }
 
-auto emit_one(std::ostream& out, const ResolvedDependency& dep) -> void
+auto emit_one(std::ostream& out, const ResolvedDependency& dep,
+              const std::filesystem::path& root) -> void
 {
   out << "\n# --- " << dep.name << " (" << to_string(dep.kind) << ") ---\n";
 
@@ -107,7 +135,7 @@ auto emit_one(std::ostream& out, const ResolvedDependency& dep) -> void
 
   const auto add_subdirectory = [&]
   {
-    out << "add_subdirectory(" << quote(dep.source_path) << " "
+    out << "add_subdirectory(" << quote(display_path(dep.source_path, root)) << " "
         << "\"${CMAKE_BINARY_DIR}/_tibs/" << dep.name << "\" EXCLUDE_FROM_ALL)\n";
   };
 
@@ -121,7 +149,7 @@ auto emit_one(std::ostream& out, const ResolvedDependency& dep) -> void
       }
       else
       {
-        emit_header_only(out, dep);
+        emit_header_only(out, dep, root);
       }
       expose_headers = true;
       break;
@@ -173,13 +201,19 @@ auto emit_one(std::ostream& out, const ResolvedDependency& dep) -> void
   //
   if (expose_headers && !dep.source_path.empty())
   {
-    emit_include_dirs(out, detect_include_dirs(dep.source_path));
+    emit_include_dirs(out, detect_include_dirs(dep.source_path), root);
   }
 }
 
 } // namespace
 
 auto DependencyPrelude::generate(const std::vector<ResolvedDependency>& resolved) -> std::string
+{
+  return generate(resolved, {});
+}
+
+auto DependencyPrelude::generate(const std::vector<ResolvedDependency>& resolved,
+                                 const std::filesystem::path& root) -> std::string
 {
   std::ostringstream out;
 
@@ -196,7 +230,7 @@ auto DependencyPrelude::generate(const std::vector<ResolvedDependency>& resolved
 
   for (const auto& dep : resolved)
   {
-    emit_one(out, dep);
+    emit_one(out, dep, root);
   }
 
   return out.str();
@@ -208,7 +242,12 @@ auto DependencyPrelude::write(const std::filesystem::path& path,
   std::error_code ec;
   std::filesystem::create_directories(path.parent_path(), ec);
 
-  const auto contents = generate(resolved);
+  //
+  // The prelude lives at <root>/_tibs/dependencies.cmake; paths pointing inside
+  // the project (vendored deps) are emitted relative to that root so a
+  // committed prelude stays valid on other machines.
+  //
+  const auto contents = generate(resolved, path.parent_path().parent_path());
 
   //
   // cmake include()s this file, so a rewrite with a fresh mtime would force a

@@ -10,19 +10,37 @@
 namespace
 {
 
+//
+// v2 resolve mode: conditionals evaluate at transpile time, so the emitted
+// CMake contains only the taken branch. These tests assert *which* target
+// survives, which is the observable of the evaluation.
+//
+
 auto render(const std::string& source) -> std::string
 {
   auto result = Melon::FrontendPipeline::graph_source("conditional.melon", source);
 
-  REQUIRE(result.success);
-  REQUIRE(result.semantic_diagnostics.empty());
+  //
+  // on-disk sources do not exist in these tests, so filesystem validation
+  // may emit G003/G005; every other error is a real failure.
+  //
+
+  for (const auto& diagnostic : result.semantic_diagnostics)
+  {
+    if (diagnostic.severity == Melon::DiagnosticSeverity::Error &&
+        diagnostic.code != Melon::DiagnosticCode::MissingSourceFile &&
+        diagnostic.code != Melon::DiagnosticCode::InvalidIncludeDirectory)
+    {
+      FAIL("unexpected error diagnostic");
+    }
+  }
 
   Melon::BackendContext      backend_context;
   Melon::BackendLoweringPass lowering{backend_context};
 
   auto backend_graph = lowering.run(result.build_graph);
 
-  std::stringstream  stream;
+  std::stringstream   stream;
   Melon::CMakeBackend backend;
 
   backend.emit(stream, backend_graph);
@@ -32,103 +50,115 @@ auto render(const std::string& source) -> std::string
 
 } // namespace
 
-TEST_CASE("cmake backend emits AND/OR/NOT for logical operators")
+TEST_CASE("logical operators evaluate at transpile time: AND/OR/NOT")
 {
   const std::string source = R"(
     project "app" {
-      option a = true "A"
-      option b = false "B"
-      option c = true "C"
+      option a : bool = true  "A"
+      option b : bool = false "B"
+      option c : bool = true  "C"
 
       if a && b || c {
-        message "matched"
+        executable "taken" { sources ["t.cpp"] }
+      } else {
+        executable "skipped" { sources ["s.cpp"] }
       }
     }
   )";
 
   const auto output = render(source);
 
-  REQUIRE(output.find("if(a AND b OR c)") != std::string::npos);
+  REQUIRE(output.find("add_executable(taken") != std::string::npos);
+  REQUIRE(output.find("add_executable(skipped") == std::string::npos);
+  REQUIRE(output.find("if(") == std::string::npos);
 }
 
-TEST_CASE("cmake backend emits STREQUAL for ==")
+TEST_CASE("string equality == picks the matching branch")
 {
   const std::string source = R"(
     project "app" {
       let target_os = "Linux"
 
       if target_os == "Linux" {
-        message "linux"
+        executable "linux" { sources ["l.cpp"] }
+      } else {
+        executable "other" { sources ["o.cpp"] }
       }
     }
   )";
 
   const auto output = render(source);
 
-  REQUIRE(output.find("if(target_os STREQUAL Linux)") != std::string::npos);
+  REQUIRE(output.find("add_executable(linux") != std::string::npos);
+  REQUIRE(output.find("add_executable(other") == std::string::npos);
 }
 
-TEST_CASE("cmake backend emits NOT (a STREQUAL b) for !=")
+TEST_CASE("string inequality != picks the else branch on match")
 {
   const std::string source = R"(
     project "app" {
       let target_os = "Linux"
 
-      if target_os != "Windows" {
-        message "not windows"
+      if target_os != "Linux" {
+        executable "taken" { sources ["t.cpp"] }
+      } else {
+        executable "skipped" { sources ["s.cpp"] }
       }
     }
   )";
 
   const auto output = render(source);
 
-  REQUIRE(output.find("if(NOT (target_os STREQUAL Windows))") != std::string::npos);
+  REQUIRE(output.find("add_executable(taken") == std::string::npos);
+  REQUIRE(output.find("add_executable(skipped") != std::string::npos);
 }
 
-TEST_CASE("cmake backend emits relational operators")
+TEST_CASE("numeric relational operators compare numerically")
 {
   const std::string source = R"(
     project "app" {
       let threads = 8
 
       if threads >= 4 and threads < 16 {
-        message "ok"
+        executable "ranged" { sources ["r.cpp"] }
       }
     }
   )";
 
   const auto output = render(source);
 
-  REQUIRE(output.find("if(threads GREATER_EQUAL 4 AND threads LESS 16)") != std::string::npos);
+  REQUIRE(output.find("add_executable(ranged") != std::string::npos);
 }
 
-TEST_CASE("cmake backend emits NOT for unary !")
+TEST_CASE("unary ! negates options")
 {
   const std::string source = R"(
     project "app" {
-      option enabled = true "E"
+      option enabled : bool = false "E"
 
       if !enabled {
-        message "off"
+        executable "off" { sources ["off.cpp"] }
       }
     }
   )";
 
   const auto output = render(source);
 
-  REQUIRE(output.find("if(NOT enabled)") != std::string::npos);
+  REQUIRE(output.find("add_executable(off") != std::string::npos);
 }
 
-TEST_CASE("cmake backend parenthesises lower-precedence sub-expressions")
+TEST_CASE("parenthesised groups drive evaluation order")
 {
   const std::string source = R"(
     project "app" {
-      option a = true "A"
-      option b = false "B"
-      option c = true "C"
+      option a : bool = true  "A"
+      option b : bool = false "B"
+      option c : bool = false "C"
 
       if (a or b) and c {
-        message "matched"
+        executable "taken" { sources ["t.cpp"] }
+      } else {
+        executable "skipped" { sources ["s.cpp"] }
       }
     }
   )";
@@ -136,22 +166,24 @@ TEST_CASE("cmake backend parenthesises lower-precedence sub-expressions")
   const auto output = render(source);
 
   //
-  // a or b is OR (precedence 0); enclosing AND has higher precedence (1), so
-  // the OR must be parenthesised in the emitted CMake to preserve grouping.
+  // (a or b) and c == (true) and false == false -> else branch
   //
 
-  REQUIRE(output.find("if((a OR b) AND c)") != std::string::npos);
+  REQUIRE(output.find("add_executable(taken") == std::string::npos);
+  REQUIRE(output.find("add_executable(skipped") != std::string::npos);
 }
 
-TEST_CASE("cmake backend keeps unary NOT tight around its operand")
+TEST_CASE("unary not binds tighter than and")
 {
   const std::string source = R"(
     project "app" {
-      option enabled = true "E"
-      option ready = false "R"
+      option enabled : bool = true  "E"
+      option ready   : bool = false "R"
 
       if not enabled and ready {
-        message "matched"
+        executable "taken" { sources ["t.cpp"] }
+      } else {
+        executable "skipped" { sources ["s.cpp"] }
       }
     }
   )";
@@ -159,9 +191,32 @@ TEST_CASE("cmake backend keeps unary NOT tight around its operand")
   const auto output = render(source);
 
   //
-  // NOT binds tighter than AND so no parens around `NOT enabled` are needed;
-  // the CMake parser groups it the same way Melon did.
+  // (not true) and false == false -> else branch
   //
 
-  REQUIRE(output.find("if(NOT enabled AND ready)") != std::string::npos);
+  REQUIRE(output.find("add_executable(taken") == std::string::npos);
+  REQUIRE(output.find("add_executable(skipped") != std::string::npos);
+}
+
+TEST_CASE("host facts resolve in conditions")
+{
+  const std::string source = R"(
+    project "app" {
+      if host.os == "linux" {
+        executable "linux_only" { sources ["l.cpp"] }
+      }
+      if host.os == "windows" {
+        executable "windows_only" { sources ["w.cpp"] }
+      }
+    }
+  )";
+
+  const auto output = render(source);
+
+#if defined(__linux__)
+  REQUIRE(output.find("add_executable(linux_only") != std::string::npos);
+  REQUIRE(output.find("add_executable(windows_only") == std::string::npos);
+#else
+  REQUIRE(output.find("add_executable(linux_only") == std::string::npos);
+#endif
 }

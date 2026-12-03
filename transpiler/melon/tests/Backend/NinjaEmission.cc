@@ -13,11 +13,9 @@ namespace
 
 //
 // graph_source goes through FilesystemValidationPass which complains about
-// missing files; the Ninja tests do not need on-disk source files so we use
-// analyze_source + manually run graph lowering against the build graph.
-// Instead of replicating that wiring, we simply use graph_source and tolerate
-// G003/G005 warnings: the BackendGraph is still populated and the emitter
-// runs on it.
+// missing files; the Ninja tests do not need on-disk source files, so we
+// tolerate G003/G005 failures: the BackendGraph is still populated and the
+// emitter runs on it.
 //
 
 auto render(const std::string& source) -> std::string
@@ -31,7 +29,7 @@ auto render(const std::string& source) -> std::string
 
   auto backend_graph = lowering.run(result.build_graph);
 
-  std::stringstream stream;
+  std::stringstream  stream;
   Melon::NinjaBackend backend;
 
   backend.emit(stream, backend_graph);
@@ -144,7 +142,7 @@ TEST_CASE("ninja propagates PUBLIC and INTERFACE entries from deps")
 
       executable "app" {
         sources [ "src/main.cpp" ]
-        depends [ core ]
+        deps [ core ]
       }
     }
   )";
@@ -207,18 +205,18 @@ TEST_CASE("ninja propagates PUBLIC and INTERFACE entries from deps")
   REQUIRE(output.find("$builddir/libcore.a") != std::string::npos);
 }
 
-TEST_CASE("ninja maps cpp_standard / c_standard to -std flags")
+TEST_CASE("ninja maps cpp_std / c_std to -std flags")
 {
   const std::string source = R"(
     project "demo" {
       static_library "core" {
         sources [ "src/x.cpp" ]
-        cpp_standard 23
+        cpp_std 23
       }
 
       executable "cli" {
         sources [ "src/cli.c" ]
-        c_standard 11
+        c_std 11
       }
     }
   )";
@@ -229,13 +227,29 @@ TEST_CASE("ninja maps cpp_standard / c_standard to -std flags")
   REQUIRE(output.find("cflags_cli = -std=c11") != std::string::npos);
 }
 
-TEST_CASE("ninja maps link entries to -l flags or passes them through")
+TEST_CASE("ninja adds -fPIC for pic true")
+{
+  const std::string source = R"(
+    project "demo" {
+      static_library "core" {
+        sources [ "src/x.cpp" ]
+        pic true
+      }
+    }
+  )";
+
+  const auto output = render(source);
+
+  REQUIRE(output.find("cflags_core = -fPIC") != std::string::npos);
+}
+
+TEST_CASE("ninja maps deps string entries to -l flags or passes them through")
 {
   const std::string source = R"(
     project "demo" {
       executable "app" {
         sources [ "src/main.cpp" ]
-        link [ "pthread", "fmt::fmt", "-Wl,--no-as-needed", "/opt/lib/libbaz.a" ]
+        deps [ "pthread", "fmt::fmt", "-Wl,--no-as-needed", "/opt/lib/libbaz.a" ]
       }
     }
   )";
@@ -290,7 +304,7 @@ TEST_CASE("ninja represents interface targets as phony nodes")
 
       executable "app" {
         sources [ "src/main.cpp" ]
-        depends [ iface ]
+        deps [ iface ]
       }
     }
   )";
@@ -314,17 +328,45 @@ TEST_CASE("ninja represents interface targets as phony nodes")
           std::string::npos);
 }
 
-TEST_CASE("ninja surfaces project-scope directives as skip comments")
+TEST_CASE("resolve mode: configure-time constructs leave no skip comments")
 {
+  //
+  // v2: options, variables, messages and conditionals are evaluated by the
+  // configure step. The Ninja output contains no trace of them — the skip
+  // table is gone.
+  //
+
   const std::string source = R"(
     project "demo" {
-      option ENABLE_X = true "Enable X"
+      option enable_x : bool = true "Enable X"
       let some_var = "value"
       message "configuring"
-      package "fmt"
 
-      raw {
-        set(CMAKE_FOO bar)
+      if enable_x {
+        executable "app" {
+          sources [ "src/main.cpp" ]
+        }
+      }
+    }
+  )";
+
+  const auto output = render(source);
+
+  REQUIRE(output.find("# skipped") == std::string::npos);
+  REQUIRE(output.find("build $builddir/app: link_exe") != std::string::npos);
+}
+
+TEST_CASE("raw blocks: cmake tag ignored, ninja tag emitted verbatim")
+{
+  const std::string source = R"(
+    project "demo" {
+      raw cmake {
+        set(FOO bar)
+      }
+
+      raw ninja {
+        pool link_pool
+          depth = 2
       }
 
       executable "app" {
@@ -335,53 +377,94 @@ TEST_CASE("ninja surfaces project-scope directives as skip comments")
 
   const auto output = render(source);
 
-  REQUIRE(output.find("# skipped (no Ninja equivalent): option ENABLE_X") != std::string::npos);
-  REQUIRE(output.find("# skipped (no Ninja equivalent): let / standard some_var") !=
+  REQUIRE(output.find("set(FOO") == std::string::npos);
+  REQUIRE(output.find("pool link_pool") != std::string::npos);
+  REQUIRE(output.find("depth = 2") != std::string::npos);
+}
+
+TEST_CASE("ninja emits generate rules as build edges")
+{
+  const std::string source = R"(
+    project "demo" {
+      generate parser {
+        inputs  [ "src/grammar.y" ]
+        outputs [ "parser.tab.cc" ]
+        command "bison -d ${inputs} -o ${outputs[0]}"
+      }
+
+      executable "app" {
+        sources [ "src/main.cpp", parser.outputs ]
+      }
+    }
+  )";
+
+  const auto output = render(source);
+
+  REQUIRE(output.find("rule generate_parser") != std::string::npos);
+  REQUIRE(output.find("build $builddir/parser.tab.cc: generate_parser") != std::string::npos);
+  REQUIRE(output.find("bison -d src/grammar.y -o parser.tab.cc") != std::string::npos);
+
+  //
+  // the generated source compiles as an edge of the consuming target
+  //
+
+  REQUIRE(output.find("parser.tab.cc.o: cxx_compile $builddir/parser.tab.cc") !=
           std::string::npos);
-  REQUIRE(output.find("# skipped (no Ninja equivalent): message") != std::string::npos);
-  REQUIRE(output.find("# skipped (no Ninja equivalent): package fmt") != std::string::npos);
-  REQUIRE(output.find("# skipped (no Ninja equivalent): raw block") != std::string::npos);
 }
 
-TEST_CASE("ninja emit still writes `# skipped` comments for unsupported constructs")
+TEST_CASE("ninja emits tests as a phony test edge")
 {
-  //
-  // the diagnostics live in NinjaValidationPass now (see NinjaValidation.cc),
-  // but the inline `# skipped: ...` comments in the .ninja output stay so the
-  // generated file documents its own gaps. This test only verifies the
-  // comments — the diagnostics are exercised separately.
-  //
-
   const std::string source = R"(
     project "demo" {
-      option ENABLE_X = true "Enable X"
-      package "fmt"
-
       executable "app" {
         sources [ "src/main.cpp" ]
+      }
+
+      test "app_runs" {
+        run app
+        args [ "--quiet" ]
       }
     }
   )";
 
   const auto output = render(source);
 
-  REQUIRE(output.find("# skipped (no Ninja equivalent): option ENABLE_X") != std::string::npos);
-  REQUIRE(output.find("# skipped (no Ninja equivalent): package fmt") != std::string::npos);
+  REQUIRE(output.find("build test_app_runs: run_test $builddir/app") != std::string::npos);
+  REQUIRE(output.find("args = --quiet") != std::string::npos);
+  REQUIRE(output.find("build test: phony test_app_runs") != std::string::npos);
 }
 
-TEST_CASE("ninja backend's own diagnostics() is empty (validation owns them)")
+TEST_CASE("ninja emits install edges and an install phony")
+{
+  const std::string source = R"(
+    project "demo" {
+      executable "app" {
+        sources [ "src/main.cpp" ]
+        install true
+      }
+
+      install_data [ "docs/app.1" ] dir "share/man/man1"
+    }
+  )";
+
+  const auto output = render(source);
+
+  REQUIRE(output.find("rule install_exec") != std::string::npos);
+  REQUIRE(output.find("$prefix/bin/app: install_exec $builddir/app") != std::string::npos);
+  REQUIRE(output.find("$prefix/share/man/man1/app.1: install_file") != std::string::npos);
+  REQUIRE(output.find("build install: phony") != std::string::npos);
+}
+
+TEST_CASE("ninja backend's own diagnostics() stays empty (validation owns them)")
 {
   //
-  // post-refactor: the backend itself does not push diagnostics during emit.
-  // NinjaValidationPass is the single source of truth. This test guards
-  // against re-introducing emit-time diagnostic emission, which would create
-  // two parallel reporting paths.
+  // the backend itself does not push diagnostics during emit;
+  // NinjaValidationPass is the single source of truth.
   //
 
   const std::string source = R"(
     project "demo" {
-      option ENABLE_X = true "Enable X"
-      package "fmt"
+      option enable_x : bool = true "Enable X"
 
       executable "app" {
         sources [ "src/main.cpp" ]
@@ -396,36 +479,8 @@ TEST_CASE("ninja backend's own diagnostics() is empty (validation owns them)")
 
   auto backend_graph = lowering.run(result.build_graph);
 
-  std::stringstream stream;
+  std::stringstream  stream;
   Melon::NinjaBackend backend;
-
-  backend.emit(stream, backend_graph);
-
-  REQUIRE(backend.diagnostics().empty());
-}
-
-TEST_CASE("cmake backend emits no skip diagnostics for the same source")
-{
-  const std::string source = R"(
-    project "demo" {
-      option ENABLE_X = true "Enable X"
-      package "fmt"
-
-      executable "app" {
-        sources [ "src/main.cpp" ]
-      }
-    }
-  )";
-
-  auto result = Melon::FrontendPipeline::graph_source("cmake.melon", source);
-
-  Melon::BackendContext      backend_context;
-  Melon::BackendLoweringPass lowering{backend_context};
-
-  auto backend_graph = lowering.run(result.build_graph);
-
-  std::stringstream stream;
-  Melon::CMakeBackend backend;
 
   backend.emit(stream, backend_graph);
 

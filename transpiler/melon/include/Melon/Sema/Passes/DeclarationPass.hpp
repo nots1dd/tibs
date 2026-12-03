@@ -21,29 +21,22 @@ public:
   [[nodiscard]]
   auto diagnostics() const -> const std::vector<Diagnostic>& override;
 
-  auto visit_project(ProjectNode& node) -> void override;
-
-  auto visit_namespace(NamespaceNode& node) -> void override;
-
   auto visit_target(TargetNode& node) -> void override;
 
   auto visit_option(OptionNode& node) -> void override;
 
   auto visit_variable(VariableNode& node) -> void override;
 
+  auto visit_dependency(DependencyNode& node) -> void override;
+
+  auto visit_generate(GenerateNode& node) -> void override;
+
 private:
-  auto declare_scope_symbol(SymbolKind kind, InternedString name, ASTNode& node,
-                            Scope* nested_scope) -> Symbol*;
-
-  auto qualified_target_name(InternedString name) const -> std::string;
-
-  auto source_qualified_name(InternedString name) const -> std::string;
+  auto declare_symbol(SymbolKind kind, InternedString name, ASTNode& node) -> Symbol*;
 
   SemanticContext& m_context;
 
   Scope* m_current_scope = nullptr;
-
-  std::vector<InternedString> m_scope_path;
 
   std::vector<Diagnostic> m_diagnostics;
 };

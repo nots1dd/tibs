@@ -560,8 +560,26 @@ auto TibsApplication::run(int argc, char** argv) -> int
         ++matched;
 
         const auto fresh = Package::GitSource::fetch(entry.url, entry.ref, /*rev=*/"");
-        Package::CacheManager::record(entry.name, entry.url, entry.ref, fresh.commit, fresh.path,
-                                      /*consumer=*/"");
+
+        //
+        // Re-record under the fresh commit's checkout, preserving the usage set
+        // so `tibs cache list` keeps showing which projects consume this package
+        // (record() keys on the checkout path, so a new commit would otherwise
+        // start a fresh, consumer-less index row).
+        //
+        if (entry.consumers.empty())
+        {
+          Package::CacheManager::record(entry.name, entry.url, entry.ref, fresh.commit,
+                                        fresh.path, /*consumer=*/"");
+        }
+        else
+        {
+          for (const auto& consumer : entry.consumers)
+          {
+            Package::CacheManager::record(entry.name, entry.url, entry.ref, fresh.commit,
+                                          fresh.path, consumer);
+          }
+        }
 
         if (fresh.commit != entry.commit)
         {

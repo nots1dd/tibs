@@ -15,7 +15,7 @@ TEST_CASE("scope lookup finds parent symbols")
 
   REQUIRE(global.insert(symbol));
 
-  Melon::Scope child(Melon::ScopeKind::Namespace, &global);
+  Melon::Scope child(Melon::ScopeKind::Project, &global);
 
   REQUIRE(child.lookup(symbol.name) != nullptr);
 }

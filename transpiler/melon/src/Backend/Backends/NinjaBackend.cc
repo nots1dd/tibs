@@ -1,5 +1,6 @@
 #include <Melon/Backend/Backends/NinjaBackend.hpp>
 
+#include <filesystem>
 #include <sstream>
 #include <unordered_set>
 
@@ -11,14 +12,6 @@ namespace Melon
 
 namespace
 {
-
-//
-// CMake variable expansions (`${name}`) and other configure-time idioms
-// cannot be evaluated at Melon-time. We pass them through Ninja-style as
-// `${name}` — Ninja itself does not expand them, so the user sees the
-// unresolved string in the generated file. That is preferable to silently
-// losing the entry; build-time errors surface the gap.
-//
 
 auto is_linker_flag(const std::string& value) -> bool
 {
@@ -43,9 +36,7 @@ auto linker_arg_for(const std::string& value) -> std::string
   }
 
   //
-  // `fmt::fmt`, `Threads::Threads` style imported targets are CMake-only.
-  // Best-effort: strip the namespace and emit `-l<base>` — the user can swap
-  // for a literal library name in source if this is wrong.
+  // `fmt::fmt` style imported-target names: strip the namespace.
   //
 
   const auto sep = value.rfind("::");
@@ -54,10 +45,6 @@ auto linker_arg_for(const std::string& value) -> std::string
   {
     return "-l" + value.substr(sep + 2);
   }
-
-  //
-  // bare library name (`pthread`, `m`) → `-lpthread`, `-lm`.
-  //
 
   return "-l" + value;
 }
@@ -81,8 +68,7 @@ auto join(const std::vector<std::string>& items) -> std::string
 
 //
 // dedupe while preserving insertion order. Visibility propagation can pull
-// the same -Iinclude through both A and B; CMake collapses duplicates and
-// Ninja is happiest the same way.
+// the same -Iinclude through both A and B; Ninja is happiest with one copy.
 //
 
 auto dedupe(std::vector<std::string>& items) -> void
@@ -124,20 +110,32 @@ auto target_type_label(TargetType type) -> std::string_view
   return "unknown";
 }
 
+//
+// destination helpers for install rules. The layout mirrors GNUInstallDirs:
+// executables to bin, libraries to lib, headers to include.
+//
+
+auto install_dir_for(const BackendTarget& target) -> std::string
+{
+  return target.type == TargetType::Executable ? "bin" : "lib";
+}
+
 } // namespace
 
 auto NinjaBackend::target_output(const BackendTarget& target) const -> std::string
 {
+  const auto& name = target.output;
+
   switch (target.type)
   {
     case TargetType::Executable:
-      return "$builddir/" + target.name;
+      return "$builddir/" + name.generic_string();
 
     case TargetType::StaticLibrary:
-      return "$builddir/lib" + target.name + ".a";
+      return "$builddir/lib" + name.generic_string() + ".a";
 
     case TargetType::SharedLibrary:
-      return "$builddir/lib" + target.name + ".so";
+      return "$builddir/lib" + name.generic_string() + ".so";
 
     case TargetType::Interface:
       return target.name;
@@ -146,7 +144,18 @@ auto NinjaBackend::target_output(const BackendTarget& target) const -> std::stri
   return target.name;
 }
 
-auto NinjaBackend::compute_effective(const BackendTarget& target) const -> EffectiveFlags
+auto NinjaBackend::source_path(const BackendSourceFile& source) const -> std::string
+{
+  if (source.generated)
+  {
+    return "$builddir/" + source.path.generic_string();
+  }
+
+  return source.path.generic_string();
+}
+
+auto NinjaBackend::compute_effective(const BackendTarget& target, const BackendGraph& graph) const
+  -> EffectiveFlags
 {
   EffectiveFlags result;
 
@@ -160,50 +169,71 @@ auto NinjaBackend::compute_effective(const BackendTarget& target) const -> Effec
     return v == Visibility::Public || v == Visibility::Private || v == Visibility::Default;
   };
 
-  for (const auto& include : target.include_dirs)
-  {
-    if (self_applies(include.visibility))
-    {
-      result.includes.push_back("-I" + include.path.generic_string());
-    }
-  }
-
-  for (const auto& define : target.defines)
-  {
-    if (self_applies(define.visibility))
-    {
-      result.defines.push_back("-D" + define.value);
-    }
-  }
-
-  for (const auto& flag : target.compile_options)
-  {
-    if (self_applies(flag.visibility))
-    {
-      result.compile_options.push_back(flag.value);
-    }
-  }
-
-  for (const auto& link : target.link_libraries)
-  {
-    if (self_applies(link.visibility))
-    {
-      result.link_libs.push_back(linker_arg_for(link.value));
-    }
-  }
-
-  //
-  // transitive contributions: PUBLIC + INTERFACE entries from each
-  // dependency. We do not recurse beyond one hop — CMake's link-interface
-  // propagates further, but the existing CycleDetectionPass guarantees
-  // termination, and a single hop captures the common case while keeping
-  // the implementation tractable. Multi-hop chasing is a known limitation.
-  //
-
   auto consumer_inherits = [](Visibility v) -> bool
   {
     return v == Visibility::Public || v == Visibility::Interface;
   };
+
+  auto fold_flags = [&](const auto& items, auto& sink, auto&& render)
+  {
+    for (const auto& item : items)
+    {
+      if (self_applies(item.visibility))
+      {
+        sink.push_back(render(item));
+      }
+    }
+  };
+
+  fold_flags(target.include_dirs, result.includes,
+             [](const auto& i) { return "-I" + i.path.generic_string(); });
+
+  fold_flags(target.defines, result.defines, [](const auto& d) { return "-D" + d.value; });
+
+  fold_flags(target.compile_options, result.compile_options, [](const auto& o) { return o.value; });
+
+  fold_flags(target.link_options, result.link_libs, [](const auto& o) { return o.value; });
+
+  fold_flags(target.link_libraries, result.link_libs,
+             [](const auto& l) { return linker_arg_for(l.value); });
+
+  //
+  // external dependencies discovered via pkg-config: cflags fold into the
+  // compile line, libs into the link line.
+  //
+
+  for (const auto& external : target.external_dependencies)
+  {
+    const auto& dependency = graph.dependencies[external.index];
+
+    if (!dependency.found)
+    {
+      continue;
+    }
+
+    if (self_applies(external.visibility))
+    {
+      result.compile_options.insert(result.compile_options.end(), dependency.cflags.begin(),
+                                    dependency.cflags.end());
+
+      result.link_libs.insert(result.link_libs.end(), dependency.libraries.begin(),
+                              dependency.libraries.end());
+    }
+  }
+
+  //
+  // pic: position-independent code for this target's own compiles.
+  //
+
+  if (target.pic && *target.pic)
+  {
+    result.compile_options.push_back("-fPIC");
+  }
+
+  //
+  // transitive contributions: PUBLIC + INTERFACE entries from each direct
+  // dep (targets and external dependencies).
+  //
 
   for (const auto& dep : target.dependencies)
   {
@@ -246,6 +276,14 @@ auto NinjaBackend::compute_effective(const BackendTarget& target) const -> Effec
       }
     }
 
+    for (const auto& option : dep.target->link_options)
+    {
+      if (consumer_inherits(option.visibility))
+      {
+        result.link_libs.push_back(option.value);
+      }
+    }
+
     for (const auto& link : dep.target->link_libraries)
     {
       if (consumer_inherits(link.visibility))
@@ -253,11 +291,31 @@ auto NinjaBackend::compute_effective(const BackendTarget& target) const -> Effec
         result.link_libs.push_back(linker_arg_for(link.value));
       }
     }
+
+    for (const auto& external : dep.target->external_dependencies)
+    {
+      if (!consumer_inherits(external.visibility))
+      {
+        continue;
+      }
+
+      const auto& dependency = graph.dependencies[external.index];
+
+      if (!dependency.found)
+      {
+        continue;
+      }
+
+      result.compile_options.insert(result.compile_options.end(), dependency.cflags.begin(),
+                                    dependency.cflags.end());
+
+      result.link_libs.insert(result.link_libs.end(), dependency.libraries.begin(),
+                              dependency.libraries.end());
+    }
   }
 
   //
-  // language-standard contribution: prepend to compile_options. Doing it
-  // here keeps the rule generic.
+  // language-standard contribution: prepend to compile_options.
   //
 
   if (target.cxx_standard)
@@ -290,6 +348,8 @@ auto NinjaBackend::emit_rules(std::ostream& stream) const -> void
   stream << "ninja_required_version = 1.10\n";
 
   stream << "builddir = build\n\n";
+
+  stream << "prefix = /usr/local\n\n";
 
   stream << "cxx = c++\n";
 
@@ -339,96 +399,75 @@ auto NinjaBackend::emit_rules(std::ostream& stream) const -> void
   stream << "  command = rm -f $out && $ar rcs $out $in\n";
 
   stream << "  description = AR $out\n\n";
+
+  stream << "rule run_test\n";
+
+  stream << "  command = $in $args\n";
+
+  stream << "  description = TEST $in\n\n";
+
+  stream << "rule install_file\n";
+
+  stream << "  command = install -Dm644 $in $out\n";
+
+  stream << "  description = INSTALL $out\n\n";
+
+  stream << "rule install_exec\n";
+
+  stream << "  command = install -Dm755 $in $out\n";
+
+  stream << "  description = INSTALL $out\n\n";
 }
 
-auto NinjaBackend::emit_skipped_directives(std::ostream& stream, const BackendGraph& graph) -> void
+auto NinjaBackend::emit_generates(std::ostream& stream, const BackendGraph& graph) const -> void
 {
-  //
-  // Inline `# skipped` comments in the .ninja output so the file is
-  // self-documenting. The Warning-severity B003 diagnostic for the same
-  // events is emitted by NinjaValidationPass before emit() runs — keeping
-  // the validation logic in one place rather than two.
-  //
-
-  auto skip = [&](const std::string& what) -> void
-  { stream << "# skipped (no Ninja equivalent): " << what << '\n'; };
-
-  for (const auto& directive : graph.directives)
+  for (const auto& rule : graph.generates)
   {
-    switch (directive.kind)
+    stream << "rule generate_" << rule.name << "\n";
+
+    stream << "  command = " << rule.command << "\n\n";
+
+    stream << "build";
+
+    for (const auto& output : rule.outputs)
     {
-      case BuildDirectiveKind::Option:
-        skip("option " + directive.name);
-        break;
-
-      case BuildDirectiveKind::Variable:
-        skip("let / standard " + directive.name);
-        break;
-
-      case BuildDirectiveKind::Message:
-        skip("message");
-        break;
-
-      case BuildDirectiveKind::Conditional:
-        skip("if/else (configure-time)");
-        break;
-
-      case BuildDirectiveKind::NativeBlock:
-        skip("raw block (CMake-specific)");
-        break;
-
-      case BuildDirectiveKind::Include:
-        skip("include " + directive.value);
-        break;
-
-      case BuildDirectiveKind::FetchContent:
-        skip("fetch_content " + directive.name);
-        break;
-
-      case BuildDirectiveKind::Package:
-        skip("package " + directive.name);
-        break;
-
-      case BuildDirectiveKind::TargetProperty:
-        skip("conditional target property on " + directive.target_name);
-        break;
+      stream << " $builddir/" << output;
     }
-  }
 
-  if (!graph.directives.empty())
-  {
-    stream << '\n';
+    stream << ": generate_" << rule.name;
+
+    for (const auto& input : rule.inputs)
+    {
+      std::filesystem::path path{input};
+
+      if (path.is_relative() && !rule.root_dir.empty())
+      {
+        path = rule.root_dir / path;
+      }
+
+      stream << ' ' << path.generic_string();
+    }
+
+    stream << "\n\n";
   }
 }
 
-auto NinjaBackend::emit_target(std::ostream& stream, const BackendTarget& target) const -> void
+auto NinjaBackend::emit_target(std::ostream& stream, const BackendTarget& target,
+                               const BackendGraph& graph) const -> void
 {
   stream << "# === " << target_type_label(target.type) << ": " << target.name << " ===\n";
 
   if (target.type == TargetType::Interface)
   {
     //
-    // interface targets carry usage requirements only. Ninja has no notion
-    // of header-only libraries; consumers receive the includes via the
-    // visibility-propagation walk above. We emit a phony so users can `ninja
-    // <name>` and get the targets that depend on it.
+    // interface targets carry usage requirements only; consumers receive
+    // them via the visibility-propagation walk. The phony gives users a
+    // `ninja <name>` handle.
     //
 
     stream << "build " << target.name << ": phony\n\n";
 
     return;
-  }
-
-  if (!target.native_blocks.empty())
-  {
-    stream << "# skipped " << target.native_blocks.size()
-           << " raw block(s) on target '" << target.name << "'\n";
-  }
-
-  if (!target.directives.empty())
-  {
-    stream << "# skipped " << target.directives.size()
-           << " conditional directive(s) on target '" << target.name << "'\n";
   }
 
   if (target.sources.empty())
@@ -438,7 +477,7 @@ auto NinjaBackend::emit_target(std::ostream& stream, const BackendTarget& target
     return;
   }
 
-  const auto eff = compute_effective(target);
+  const auto eff = compute_effective(target, graph);
 
   //
   // per-target variable bindings live above the build statements so each
@@ -467,21 +506,25 @@ auto NinjaBackend::emit_target(std::ostream& stream, const BackendTarget& target
 
   for (const auto& source : target.sources)
   {
-    const auto src_path = source.path.generic_string();
+    const auto src = source_path(source);
 
     //
-    // pick rule by extension. We default to cxx_compile because the project
-    // already has its standard-flag baked into cflags_<target>; .c files
-    // use the cc rule (so c_standard, when present, applies).
+    // pick rule by extension. Generated sources keep the declaring
+    // project's language routing: .c compiles with cc, everything else cxx.
     //
 
     const bool is_c = source.path.has_extension() && source.path.extension() == ".c";
 
-    const std::string obj_path =
-      "$builddir/obj/" + target.name + "/" + src_path + ".o";
+    //
+    // the object path carries the full source path (build-dir-relative for
+    // generated sources) so same-named files in different directories never
+    // collide.
+    //
 
-    stream << "build " << obj_path << ": " << (is_c ? "cc_compile" : "cxx_compile") << ' '
-           << src_path << '\n';
+    const std::string obj_path = "$builddir/obj/" + target.name + "/" + src + ".o";
+
+    stream << "build " << obj_path << ": " << (is_c ? "cc_compile" : "cxx_compile") << ' ' << src
+           << '\n';
 
     stream << "  cflags = $" << cflags_var << '\n';
 
@@ -552,8 +595,8 @@ auto NinjaBackend::emit_target(std::ostream& stream, const BackendTarget& target
   stream << '\n';
 
   //
-  // aliases: emit a phony per alias so `ninja Foo::foo` resolves to the
-  // real output. Ninja accepts `::` in target names.
+  // aliases: emit a phony per alias so `ninja <alias>` resolves to the real
+  // output.
   //
 
   for (const auto& alias : target.aliases)
@@ -571,6 +614,109 @@ auto NinjaBackend::emit_target(std::ostream& stream, const BackendTarget& target
   }
 }
 
+auto NinjaBackend::emit_tests(std::ostream& stream, const BackendGraph& graph) const -> void
+{
+  if (graph.tests.empty())
+  {
+    return;
+  }
+
+  stream << "# === tests ===\n";
+
+  std::vector<std::string> edges;
+
+  for (const auto& test : graph.tests)
+  {
+    if (!test.run)
+    {
+      continue;
+    }
+
+    const auto edge = "test_" + test.name;
+
+    stream << "build " << edge << ": run_test " << target_output(*test.run) << '\n';
+
+    if (!test.args.empty())
+    {
+      stream << "  args = " << join(test.args) << '\n';
+    }
+
+    stream << '\n';
+
+    edges.push_back(edge);
+  }
+
+  stream << "build test: phony " << join(edges) << "\n\n";
+}
+
+auto NinjaBackend::emit_install(std::ostream& stream, const BackendGraph& graph) const -> void
+{
+  std::vector<std::string> edges;
+
+  for (const auto* target : graph.targets)
+  {
+    if (!target || !target->install || target->type == TargetType::Interface)
+    {
+      continue;
+    }
+
+    const char* rule =
+      target->type == TargetType::Executable ? "install_exec" : "install_file";
+
+    const auto destination =
+      "$prefix/" + install_dir_for(*target) + "/" + target->output.filename().generic_string();
+
+    //
+    // library outputs gain their lib*.a / lib*.so decoration
+    //
+
+    std::string output = destination;
+
+    if (target->type == TargetType::StaticLibrary)
+    {
+      output = "$prefix/lib/lib" + target->output.generic_string() + ".a";
+    }
+    else if (target->type == TargetType::SharedLibrary)
+    {
+      output = "$prefix/lib/lib" + target->output.generic_string() + ".so";
+    }
+
+    stream << "build " << output << ": " << rule << ' ' << target_output(*target) << "\n\n";
+
+    edges.push_back(output);
+  }
+
+  for (const auto& rule : graph.installs)
+  {
+    for (const auto& file : rule.files)
+    {
+      std::filesystem::path path{file};
+
+      if (path.is_relative() && !rule.root_dir.empty())
+      {
+        path = rule.root_dir / path;
+      }
+
+      const auto filename = path.filename().generic_string();
+
+      const std::string destination = rule.kind == InstallKind::Headers
+                                        ? "$prefix/include/" + filename
+                                        : "$prefix/" + rule.dir + "/" + filename;
+
+      stream << "build " << destination << ": install_file " << path.generic_string() << "\n\n";
+
+      edges.push_back(destination);
+    }
+  }
+
+  if (edges.empty())
+  {
+    return;
+  }
+
+  stream << "build install: phony " << join(edges) << "\n\n";
+}
+
 auto NinjaBackend::emit(std::ostream& stream, const BackendGraph& graph) -> void
 {
   stream << "# Generated by Melon " << MELON_VERSION_STRING << "\n";
@@ -581,14 +727,60 @@ auto NinjaBackend::emit(std::ostream& stream, const BackendGraph& graph) -> void
 
   emit_rules(stream);
 
-  emit_skipped_directives(stream, graph);
+  //
+  // raw blocks tagged for ninja emit verbatim; every other tag is ignored by
+  // construction (that is the documented semantics of raw blocks).
+  //
+
+  for (const auto& block : graph.raw_blocks)
+  {
+    if (block.backend_tag != "ninja")
+    {
+      continue;
+    }
+
+    stream << block.code;
+
+    if (block.code.empty() || block.code.back() != '\n')
+    {
+      stream << '\n';
+    }
+
+    stream << '\n';
+  }
+
+  emit_generates(stream, graph);
 
   for (const auto* target : graph.targets)
   {
     if (target)
     {
-      emit_target(stream, *target);
+      emit_target(stream, *target, graph);
     }
+  }
+
+  emit_tests(stream, graph);
+
+  emit_install(stream, graph);
+
+  //
+  // default build: the real target outputs only — `test` and `install` are
+  // opt-in phony edges, not part of a bare `ninja` run.
+  //
+
+  std::vector<std::string> defaults;
+
+  for (const auto* target : graph.targets)
+  {
+    if (target && target->type != TargetType::Interface && !target->sources.empty())
+    {
+      defaults.push_back(target_output(*target));
+    }
+  }
+
+  if (!defaults.empty())
+  {
+    stream << "default " << join(defaults) << '\n';
   }
 }
 

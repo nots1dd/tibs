@@ -1,17 +1,26 @@
 project "example-project" {
+    version   "0.1.0"
+    languages [cpp]
+    cpp_std   23
 
-    message "hello there"
-    let h = 99
+    message "configuring ${project.name} ${project.version} on ${host.os}"
 
+    option logging : bool = true "Enable logging"
 
-    namespace hello
-    {
+    static_library "lexer" {
+        sources [
+            "src/Lexer/Lexer.cc"
+        ]
+
+        include_dirs public [
+            "include/Melon"
+        ]
+    }
 
     executable "app" {
-        sources [ 
+        sources [
             "src/main.cpp",
         ]
-        
 
         include_dirs [
             "include"
@@ -19,33 +28,14 @@ project "example-project" {
 
         defines [
             "DEBUG",
-            "ENABLE_LOGGING"
         ]
 
-        depends [
+        if logging {
+            defines private ["ENABLE_LOGGING"]
+        }
+
+        deps [
             lexer,
         ]
-
-    }
-
-    executable "lexer" {
-        sources [
-            "src/Lexer/Lexer.cc"
-        ]
-
-        include_dirs [
-            "include/Melon"
-        ]
-    }
-
-    }
-
-    namespace test
-    {
-      executable "app" 
-      {
-        sources ["src/main.cpp"]
-        depends [hello::lexer]
-      }
     }
 }

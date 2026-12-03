@@ -12,6 +12,7 @@
 
 #include <Tibs/Error.hpp>
 #include <Tibs/Package/Cache.hpp>
+#include <Tibs/Package/TomlString.hpp>
 
 namespace Tibs::Package
 {
@@ -150,7 +151,7 @@ auto save_index(const std::vector<CacheEntry>& entries) -> void
   {
     if (!value.empty())
     {
-      out << key << " = \"" << value << "\"\n";
+      out << key << " = \"" << toml_escape(value) << "\"\n";
     }
   };
 
@@ -167,7 +168,7 @@ auto save_index(const std::vector<CacheEntry>& entries) -> void
     out << "consumers = [";
     for (std::size_t i = 0; i < entry.consumers.size(); ++i)
     {
-      out << (i == 0 ? "" : ", ") << "\"" << entry.consumers[i] << "\"";
+      out << (i == 0 ? "" : ", ") << "\"" << toml_escape(entry.consumers[i]) << "\"";
     }
     out << "]\n";
   }
@@ -278,11 +279,16 @@ auto CacheManager::entries() -> std::vector<CacheEntry>
 
 auto CacheManager::total_size() -> std::uintmax_t
 {
+  //
+  // Sizes come straight from the disk scan: unlike entries(), no index parsing
+  // or hydration is needed just to know how much space the cache occupies
+  // (e.g. for `tibs cache clean`).
+  //
   std::uintmax_t total = 0;
 
-  for (const auto& entry : entries())
+  for (const auto& checkout : scan_disk())
   {
-    total += entry.size;
+    total += directory_size(checkout);
   }
 
   return total;
@@ -330,6 +336,13 @@ auto CacheManager::record(const std::string& name, const std::string& url, const
 
 auto CacheManager::find_by_name(const std::string& name) -> std::optional<CacheEntry>
 {
+  //
+  // Several commits of the same package can coexist in the cache (different
+  // projects pin different versions), so pick deterministically: the most
+  // recently used on-disk, CMake-buildable match.
+  //
+  std::optional<CacheEntry> best;
+
   for (auto& entry : load_index())
   {
     if (entry.name != name)
@@ -338,16 +351,21 @@ auto CacheManager::find_by_name(const std::string& name) -> std::optional<CacheE
     }
 
     std::error_code ec;
-    if (fs::exists(entry.path, ec) && has_cmakelists(entry.path))
+    if (!fs::exists(entry.path, ec) || !has_cmakelists(entry.path))
+    {
+      continue;
+    }
+
+    if (!best.has_value() || entry.last_used > best->last_used)
     {
       entry.on_disk          = true;
       entry.is_cmake_project = true;
 
-      return entry;
+      best = entry;
     }
   }
 
-  return std::nullopt;
+  return best;
 }
 
 auto CacheManager::remove(const std::string& query) -> std::optional<CacheRemoval>

@@ -9,7 +9,7 @@ TEST_CASE("self dependency emits diagnostic")
 
       executable "app" {
 
-        depends [
+        deps [
           app
         ]
       }

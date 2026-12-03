@@ -11,7 +11,8 @@ GraphNormalizationPass::GraphNormalizationPass(std::filesystem::path root)
 {
 }
 
-auto GraphNormalizationPass::normalize_path(const std::filesystem::path& path) const
+auto GraphNormalizationPass::normalize_path(const std::filesystem::path& path,
+                                            const std::filesystem::path& root) const
 
   -> std::filesystem::path
 {
@@ -23,7 +24,7 @@ auto GraphNormalizationPass::normalize_path(const std::filesystem::path& path) c
 
   if (normalized.is_relative())
   {
-    normalized = m_root / normalized;
+    normalized = root / normalized;
   }
 
   return normalized.lexically_normal();
@@ -36,12 +37,28 @@ auto GraphNormalizationPass::run(BuildGraph& graph)
   for (auto* target : graph.targets)
   {
     //
+    // paths re-root at the directory of the .melon file that declared the
+    // target (subdir support); the CLI-provided root is the fallback.
+    //
+
+    const auto& root = !target->root_dir.empty() ? target->root_dir : m_root;
+
+    //
     // normalize source files
     //
 
     for (auto& source : target->sources)
     {
-      source.path = normalize_path(source.path);
+      //
+      // generated sources are build-dir-relative; they must not re-root
+      //
+
+      if (source.generated)
+      {
+        continue;
+      }
+
+      source.path = normalize_path(source.path, root);
     }
 
     //
@@ -50,7 +67,7 @@ auto GraphNormalizationPass::run(BuildGraph& graph)
 
     for (auto& include : target->include_dirs)
     {
-      include.path = normalize_path(include.path);
+      include.path = normalize_path(include.path, root);
     }
 
     //

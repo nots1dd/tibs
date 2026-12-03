@@ -1,5 +1,6 @@
 #pragma once
 
+#include <filesystem>
 #include <memory>
 #include <string>
 #include <vector>
@@ -20,6 +21,8 @@
 
 namespace Melon
 {
+
+struct SubdirNode;
 
 struct FrontendResult
 {
@@ -42,18 +45,38 @@ struct FrontendResult
   SourceManager source_manager;
 
   //
+  // directory of this file; children re-root relative paths here.
+  //
+
+  std::filesystem::path dir;
+
+  //
+  // the subdir statement in the parent file that loaded this one (children
+  // only).
+  //
+
+  const SubdirNode* via = nullptr;
+
+  //
   // lexer
   //
 
   std::vector<Token> tokens;
 
   //
-  // ast ownership
+  // ast ownership. Children share the root's ASTContext so interned strings
+  // compare across files; only the root's pointer is non-null.
   //
 
   std::unique_ptr<ASTContext> ast_context;
 
   TranslationUnit unit;
+
+  //
+  // files loaded via subdir, in discovery order.
+  //
+
+  std::vector<std::unique_ptr<FrontendResult>> children;
 
   //
   // diagnostics

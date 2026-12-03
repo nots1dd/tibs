@@ -13,8 +13,36 @@ auto BackendLoweringPass::run(const BuildGraph& graph)
 
   -> BackendGraph
 {
-  m_graph.project_name = graph.project_name;
-  m_graph.directives   = graph.directives;
+  m_graph.project_name    = graph.project_name;
+  m_graph.project_version = graph.project_version;
+  m_graph.languages       = graph.languages;
+  m_graph.root_dir        = graph.root_dir;
+
+  //
+  // external dependencies: value copies, referenced by index.
+  //
+
+  m_dependency_index.clear();
+
+  for (const auto* dependency : graph.dependencies)
+  {
+    m_dependency_index[dependency] = m_graph.dependencies.size();
+
+    m_graph.dependencies.push_back(*dependency);
+  }
+
+  //
+  // generate rules: value copies, referenced by index.
+  //
+
+  m_generate_index.clear();
+
+  for (const auto* rule : graph.generates)
+  {
+    m_generate_index[rule] = m_graph.generates.size();
+
+    m_graph.generates.push_back(*rule);
+  }
 
   //
   // phase 1:
@@ -28,7 +56,7 @@ auto BackendLoweringPass::run(const BuildGraph& graph)
 
   //
   // phase 2:
-  // lower dependency edges
+  // lower dependency edges (targets, external dependencies, generate edges)
   //
 
   for (auto* graph_target : graph.targets)
@@ -52,7 +80,52 @@ auto BackendLoweringPass::run(const BuildGraph& graph)
       backend_target->dependencies.push_back(BackendDependency{
         .target = found->second, .visibility = dependency.visibility, .span = dependency.span});
     }
+
+    for (const auto& external : graph_target->external_dependencies)
+    {
+      if (!external.dependency)
+      {
+        continue;
+      }
+
+      backend_target->external_dependencies.push_back(
+        BackendExternalDependency{.index      = m_dependency_index.at(external.dependency),
+                                  .visibility = external.visibility,
+                                  .span       = external.span});
+    }
+
+    for (const auto* rule : graph_target->generate_edges)
+    {
+      backend_target->generate_edges.push_back(m_generate_index.at(rule));
+    }
   }
+
+  //
+  // tests: remap the run pointer to the lowered target.
+  //
+
+  for (const auto& test : graph.tests)
+  {
+    BackendTestCase lowered;
+
+    lowered.name    = test.name;
+    lowered.args    = test.args;
+    lowered.timeout = test.timeout;
+    lowered.span    = test.span;
+
+    if (test.run)
+    {
+      if (const auto found = m_targets.find(test.run); found != m_targets.end())
+      {
+        lowered.run = found->second;
+      }
+    }
+
+    m_graph.tests.push_back(std::move(lowered));
+  }
+
+  m_graph.installs   = graph.installs;
+  m_graph.raw_blocks = graph.raw_blocks;
 
   return m_graph;
 }
@@ -83,11 +156,13 @@ auto BackendLoweringPass::lower_target(BuildTarget* target)
 
   backend_target->span = target->span;
 
+  backend_target->root_dir = target->root_dir;
+
   //
   // output
   //
 
-  backend_target->output = backend_target->name;
+  backend_target->output = target->output_name.value_or(backend_target->name);
 
   //
   // sources
@@ -95,7 +170,8 @@ auto BackendLoweringPass::lower_target(BuildTarget* target)
 
   for (const auto& source : target->sources)
   {
-    backend_target->sources.push_back({.path = source.path, .span = source.span});
+    backend_target->sources.push_back(
+      {.path = source.path, .generated = source.generated, .span = source.span});
   }
 
   //
@@ -129,7 +205,17 @@ auto BackendLoweringPass::lower_target(BuildTarget* target)
   }
 
   //
-  // link libraries (raw names, separate from depends)
+  // link options
+  //
+
+  for (const auto& option : target->link_options)
+  {
+    backend_target->link_options.push_back(
+      {.value = option.value, .span = option.span, .visibility = option.visibility});
+  }
+
+  //
+  // link libraries (raw names from deps string entries)
   //
 
   for (const auto& link : target->link_libraries)
@@ -139,20 +225,22 @@ auto BackendLoweringPass::lower_target(BuildTarget* target)
   }
 
   //
-  // aliases, standards
+  // aliases, standards, pic, install
   //
 
   backend_target->aliases          = target->aliases;
   backend_target->cxx_standard     = target->cxx_standard;
   backend_target->c_standard       = target->c_standard;
   backend_target->fortran_standard = target->fortran_standard;
+  backend_target->pic              = target->pic;
+  backend_target->output_name      = target->output_name;
+  backend_target->install          = target->install;
 
   //
-  // native blocks
+  // tagged native blocks
   //
 
   backend_target->native_blocks = target->native_blocks;
-  backend_target->directives    = target->directives;
 
   //
   // registration

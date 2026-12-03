@@ -35,6 +35,8 @@ auto binary_operator_name(BinaryOperator op) -> const char*
       return "and";
     case BinaryOperator::LogicalOr:
       return "or";
+    case BinaryOperator::Concat:
+      return "+";
   }
 
   return "?";

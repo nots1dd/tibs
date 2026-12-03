@@ -10,17 +10,11 @@
 namespace Melon
 {
 
-struct Symbol;
-
 struct TargetNode final : StatementNode
 {
   TargetType type;
 
   InternedString name;
-
-  std::string qualified_name;
-
-  Symbol* symbol = nullptr;
 
   StatementList statements;
 

@@ -21,25 +21,43 @@ TEST_CASE("nested punctuation lexes correctly")
   REQUIRE(tokens[6].type == Melon::TokenType::EndOfFile);
 }
 
-TEST_CASE("qualified separator lexes as one token")
+TEST_CASE("dot and plus lex as single tokens")
 {
-  const std::string source = "core::lexer";
+  const std::string source = "host.os + ";
 
   Melon::Lexer lexer(source);
 
   auto tokens = lexer.tokenize();
 
-  REQUIRE(tokens.size() == 4);
+  REQUIRE(tokens.size() == 5);
 
   REQUIRE(tokens[0].type == Melon::TokenType::Identifier);
-  REQUIRE(tokens[1].type == Melon::TokenType::ColonColon);
+  REQUIRE(tokens[1].type == Melon::TokenType::Dot);
   REQUIRE(tokens[2].type == Melon::TokenType::Identifier);
-  REQUIRE(tokens[3].type == Melon::TokenType::EndOfFile);
+  REQUIRE(tokens[3].type == Melon::TokenType::Plus);
+  REQUIRE(tokens[4].type == Melon::TokenType::EndOfFile);
 }
 
-TEST_CASE("raw block preserves native syntax")
+TEST_CASE("colon lexes singly (v2 has no :: separator)")
 {
-  const std::string source = R"(raw {
+  const std::string source = "option x : bool";
+
+  Melon::Lexer lexer(source);
+
+  auto tokens = lexer.tokenize();
+
+  REQUIRE(tokens.size() == 5);
+
+  REQUIRE(tokens[0].type == Melon::TokenType::KeywordOption);
+  REQUIRE(tokens[1].type == Melon::TokenType::Identifier);
+  REQUIRE(tokens[2].type == Melon::TokenType::Colon);
+  REQUIRE(tokens[3].type == Melon::TokenType::Identifier);
+  REQUIRE(tokens[4].type == Melon::TokenType::EndOfFile);
+}
+
+TEST_CASE("tagged raw block preserves native syntax")
+{
+  const std::string source = R"(raw cmake {
     find_package(Threads REQUIRED)
     message(STATUS "${CMAKE_CXX_COMPILER_ID}")
   })";
@@ -49,10 +67,12 @@ TEST_CASE("raw block preserves native syntax")
   auto tokens = lexer.tokenize();
 
   REQUIRE(lexer.diagnostics().empty());
-  REQUIRE(tokens.size() == 3);
+  REQUIRE(tokens.size() == 4);
   REQUIRE(tokens[0].type == Melon::TokenType::KeywordRaw);
-  REQUIRE(tokens[1].type == Melon::TokenType::RawBlock);
-  REQUIRE(tokens[1].lexeme.find("find_package(Threads REQUIRED)") != std::string::npos);
-  REQUIRE(tokens[1].lexeme.find("${CMAKE_CXX_COMPILER_ID}") != std::string::npos);
-  REQUIRE(tokens[2].type == Melon::TokenType::EndOfFile);
+  REQUIRE(tokens[1].type == Melon::TokenType::Identifier);
+  REQUIRE(tokens[1].lexeme == "cmake");
+  REQUIRE(tokens[2].type == Melon::TokenType::RawBlock);
+  REQUIRE(tokens[2].lexeme.find("find_package(Threads REQUIRED)") != std::string::npos);
+  REQUIRE(tokens[2].lexeme.find("${CMAKE_CXX_COMPILER_ID}") != std::string::npos);
+  REQUIRE(tokens[3].type == Melon::TokenType::EndOfFile);
 }

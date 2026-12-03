@@ -70,7 +70,11 @@ project's own warning flags.
   and are pinned in `tibs.lock` (committed to VCS for reproducibility).
 - **`tibs vendor`**: copies source deps into `deps/<name>` (stripping `.git`).
   The resolver then prefers the vendored copy and skips fetching entirely, so
-  the project builds fully offline / air-gapped.
+  the project builds fully offline / air-gapped. Vendored deps are emitted in
+  the prelude as paths *relative to the project root*, so the generated
+  `CMakeLists.txt` + `_tibs/dependencies.cmake` can be committed and built by
+  consumers with nothing but CMake (see the root README). Re-running `vendor`
+  is idempotent — an already-vendored dep is kept as-is.
 
 ## Cache manager
 
@@ -134,6 +138,7 @@ package/
 │       ├── Resolver.hpp           transitive resolution, cycles, conflicts
 │       ├── Lockfile.hpp           tibs.lock (de)serialisation
 │       ├── Vendor.hpp             in-tree vendoring
-│       └── DependencyPrelude.hpp  emit _tibs/dependencies.cmake
+│       ├── DependencyPrelude.hpp  emit _tibs/dependencies.cmake
+│       └── TomlString.hpp         TOML string escaping for tibs-written files
 └── src/                       (implementations)
 ```

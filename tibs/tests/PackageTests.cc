@@ -72,6 +72,24 @@ TEST_CASE("header-only git dep gets a synthesised interface target", "[prelude]"
   CHECK(text.find("ALIAS") != std::string::npos);
 }
 
+TEST_CASE("paths inside the project root are emitted relative", "[prelude]")
+{
+  ResolvedDependency vendored;
+  vendored.name             = "fmt";
+  vendored.kind             = SourceKind::Git;
+  vendored.source_path      = "/proj/deps/fmt";
+  vendored.is_cmake_project = true;
+
+  const auto text = DependencyPrelude::generate({vendored}, "/proj");
+
+  // A committed prelude stays valid on other machines.
+  CHECK(text.find("add_subdirectory(\"deps/fmt\"") != std::string::npos);
+
+  // Paths outside the root keep their absolute form.
+  CHECK(DependencyPrelude::generate({vendored}, "/other").find("add_subdirectory(\"/proj/deps/fmt\"")
+        != std::string::npos);
+}
+
 TEST_CASE("lockfile is sorted by name for stable diffs", "[lockfile]")
 {
   ResolvedDependency b;
@@ -115,4 +133,28 @@ TEST_CASE("reading a missing lockfile yields no pins", "[lockfile]")
   const auto missing = std::filesystem::temp_directory_path() / "tibs_no_such.lock";
 
   CHECK(Lockfile::read(missing).empty());
+}
+
+TEST_CASE("lockfile round-trips values needing TOML escapes", "[lockfile]")
+{
+  ResolvedDependency tricky;
+  tricky.name          = "quote\"dep";
+  tricky.kind          = SourceKind::Git;
+  tricky.source_url    = "ssh://host/with\\backslash";
+  tricky.requested_ref = "v\"1";
+  tricky.resolved_rev  = "abcdef";
+  tricky.link_target   = "ns::tr\"ick";
+
+  const auto path = std::filesystem::temp_directory_path() /
+                    ("tibs_lock_escape_" + std::to_string(::getpid()) + ".lock");
+
+  Lockfile::write(path, {tricky});
+  const auto packages = Lockfile::read(path);
+  std::filesystem::remove(path);
+
+  REQUIRE(packages.size() == 1);
+  CHECK(packages[0].name == tricky.name);
+  CHECK(packages[0].source_url == tricky.source_url);
+  CHECK(packages[0].requested_ref == tricky.requested_ref);
+  CHECK(packages[0].link_target == tricky.link_target);
 }

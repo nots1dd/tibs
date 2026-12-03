@@ -2,7 +2,7 @@
 
 #include <Melon/AST/ASTContext.hpp>
 #include <Melon/AST/BinaryOpNode.hpp>
-#include <Melon/AST/BuildDirectiveNodes.hpp>
+#include <Melon/AST/DeclarationNodes.hpp>
 #include <Melon/AST/IdentifierNode.hpp>
 #include <Melon/AST/LiteralNode.hpp>
 #include <Melon/AST/ProjectNode.hpp>

@@ -1,6 +1,6 @@
 #include <Melon/Sema/Passes/DeclarationPass.hpp>
+
 #include <Melon/Diagnostics/DiagnosticBuilder.hpp>
-#include <sstream>
 
 namespace Melon
 {
@@ -29,181 +29,83 @@ auto DeclarationPass::diagnostics() const -> const std::vector<Diagnostic>&
   return m_diagnostics;
 }
 
-auto DeclarationPass::declare_scope_symbol(SymbolKind kind, InternedString name, ASTNode& node,
-                                           Scope* nested_scope) -> Symbol*
+auto DeclarationPass::declare_symbol(SymbolKind kind, InternedString name, ASTNode& node)
+  -> Symbol*
 {
   auto* existing = m_current_scope->lookup_local(name);
 
   if (existing && kind == SymbolKind::Target && existing->kind == SymbolKind::Target)
   {
-    auto diagnostic =
+    m_diagnostics.push_back(
 
       DiagnosticBuilder(DiagnosticSeverity::Error, DiagnosticCode::DuplicateTargetDeclaration)
         .primary(node.span, "duplicate target declared here")
         .secondary(existing->declaration->span, "previous declaration here")
-        .help("rename one of the targets")
-        .build();
-
-    m_diagnostics.push_back(std::move(diagnostic));
+        .help("target names are globally unique across the project and its subdirs; rename one")
+        .build());
 
     return nullptr;
   }
 
   if (existing)
   {
-    auto diagnostic =
+    m_diagnostics.push_back(
 
       DiagnosticBuilder(DiagnosticSeverity::Error, DiagnosticCode::DuplicateSymbolInScope)
         .primary(node.span, "duplicate symbol declared here")
         .secondary(existing->declaration->span, "previous declaration here")
         .help("rename one of the symbols")
-        .build();
-
-    m_diagnostics.push_back(std::move(diagnostic));
+        .build());
 
     return nullptr;
   }
 
-  //
-  // register symbol
-  //
-
   m_current_scope->insert(
-    Symbol{.kind = kind, .name = name, .nested_scope = nested_scope, .declaration = &node});
+    Symbol{.kind = kind, .name = name, .declaration = &node});
 
   return m_current_scope->lookup_local(name);
 }
 
-auto DeclarationPass::visit_project(ProjectNode& node) -> void
-{
-  auto* parent_scope = m_current_scope;
-  auto* project_scope = m_context.make_scope(node, ScopeKind::Project, parent_scope);
-
-  m_current_scope = project_scope;
-
-  RecursiveASTVisitor::visit_project(node);
-
-  m_current_scope = parent_scope;
-}
-
-auto DeclarationPass::visit_namespace(NamespaceNode& node) -> void
-{
-  auto* namespace_scope = m_context.make_scope(node, ScopeKind::Namespace, m_current_scope);
-
-  node.symbol = declare_scope_symbol(SymbolKind::Namespace, node.name, node, namespace_scope);
-
-  if (node.symbol)
-  {
-    m_context.register_symbol_reference(node.name, source_qualified_name(node.name), node.symbol);
-  }
-
-  auto* parent_scope = m_current_scope;
-
-  m_current_scope = namespace_scope;
-  m_scope_path.push_back(node.name);
-
-  RecursiveASTVisitor::visit_namespace(node);
-
-  m_scope_path.pop_back();
-  m_current_scope = parent_scope;
-}
-
 auto DeclarationPass::visit_target(TargetNode& node) -> void
 {
-  auto* target_scope = m_context.make_scope(node, ScopeKind::Target, m_current_scope);
+  //
+  // v2: no namespaces — every symbol lives in the shared global scope, which
+  // is also what lets subdir files reference each other's targets.
+  //
 
-  node.qualified_name = qualified_target_name(node.name);
+  declare_symbol(SymbolKind::Target, node.name, node);
 
-  node.symbol = declare_scope_symbol(SymbolKind::Target, node.name, node, target_scope);
-
-  if (!node.symbol)
-  {
-    return;
-  }
-
-  m_context.register_symbol_reference(node.name, source_qualified_name(node.name), node.symbol);
-
-  auto* parent_scope = m_current_scope;
-
-  m_current_scope = target_scope;
+  //
+  // recurse into the body so `let`/`option` declarations inside conditional
+  // branches still register (they share the flat project scope).
+  //
 
   RecursiveASTVisitor::visit_target(node);
-
-  m_current_scope = parent_scope;
 }
 
 auto DeclarationPass::visit_option(OptionNode& node) -> void
 {
   //
-  // options expose themselves to interpolation (`"${enable_tests}"`) and to
-  // conditions (`if enable_tests { ... }`). We treat them as Variable-kind
-  // symbols since semantically they are just settable build flags.
+  // options expose themselves to interpolation (`"${asan}"`) and to
+  // conditions (`if asan { ... }`). They register as Variable-kind symbols.
   //
 
-  auto* symbol = declare_scope_symbol(SymbolKind::Variable, node.name, node, /*nested_scope=*/nullptr);
-
-  if (symbol)
-  {
-    m_context.register_symbol_reference(node.name, source_qualified_name(node.name), symbol);
-  }
+  declare_symbol(SymbolKind::Variable, node.name, node);
 }
 
 auto DeclarationPass::visit_variable(VariableNode& node) -> void
 {
-  //
-  // `let` bindings register as Variable-kind symbols for the same reason as
-  // options: interpolation and condition use sites need to resolve them.
-  //
-
-  auto* symbol = declare_scope_symbol(SymbolKind::Variable, node.name, node, /*nested_scope=*/nullptr);
-
-  if (symbol)
-  {
-    m_context.register_symbol_reference(node.name, source_qualified_name(node.name), symbol);
-  }
+  declare_symbol(SymbolKind::Variable, node.name, node);
 }
 
-auto DeclarationPass::qualified_target_name(InternedString name) const -> std::string
+auto DeclarationPass::visit_dependency(DependencyNode& node) -> void
 {
-  if (m_scope_path.empty())
-  {
-    return std::string(name.view());
-  }
-
-  std::stringstream stream;
-
-  for (const auto& segment : m_scope_path)
-  {
-    stream << segment.view() << "__";
-  }
-
-  stream << name.view();
-
-  return stream.str();
+  declare_symbol(SymbolKind::Dependency, node.symbol_name, node);
 }
 
-auto DeclarationPass::source_qualified_name(InternedString name) const -> std::string
+auto DeclarationPass::visit_generate(GenerateNode& node) -> void
 {
-  if (m_scope_path.empty())
-  {
-    return std::string(name.view());
-  }
-
-  std::stringstream stream;
-
-  for (size_t i = 0; i < m_scope_path.size(); ++i)
-  {
-    if (i != 0)
-    {
-      stream << "::";
-    }
-
-    stream << m_scope_path[i].view();
-  }
-
-  stream << "::" << name.view();
-
-  return stream.str();
+  declare_symbol(SymbolKind::Generate, node.name, node);
 }
 
 } // namespace Melon

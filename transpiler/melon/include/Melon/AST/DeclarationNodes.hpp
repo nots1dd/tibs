@@ -1,6 +1,7 @@
 #pragma once
 
 #include <string>
+#include <vector>
 
 #include <Melon/AST/ASTVisitor.hpp>
 #include <Melon/AST/ExpressionNode.hpp>
@@ -11,9 +12,25 @@
 namespace Melon
 {
 
+enum class OptionType
+{
+  Bool,
+  Int,
+  String,
+  Choice,
+};
+
 struct OptionNode final : StatementNode
 {
   InternedString name;
+
+  OptionType option_type = OptionType::Bool;
+
+  //
+  // valid values for Choice options; empty for every other type.
+  //
+
+  std::vector<std::string> choices;
 
   ExpressionNode* default_value = nullptr;
 
@@ -55,26 +72,6 @@ struct ConditionalNode final : StatementNode
   ConditionalNode() : StatementNode(ASTNodeKind::Conditional) {}
 
   void accept(ASTVisitor& visitor) override { visitor.visit_conditional(*this); }
-};
-
-struct IncludeNode final : StatementNode
-{
-  ExpressionNode* path = nullptr;
-
-  IncludeNode() : StatementNode(ASTNodeKind::Include) {}
-
-  void accept(ASTVisitor& visitor) override { visitor.visit_include(*this); }
-};
-
-struct FetchContentNode final : StatementNode
-{
-  InternedString name;
-
-  NodeList<PropertyNode> properties;
-
-  FetchContentNode() : StatementNode(ASTNodeKind::FetchContent) {}
-
-  void accept(ASTVisitor& visitor) override { visitor.visit_fetch_content(*this); }
 };
 
 } // namespace Melon

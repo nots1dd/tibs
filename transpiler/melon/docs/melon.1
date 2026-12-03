@@ -1,6 +1,6 @@
 .\" Manpage for melon.
 .\" Contact the project at https://github.com/nots1dd/tibs to report bugs.
-.TH MELON 1 "2026-05-29" "melon 0.3.0" "Melon Manual"
+.TH MELON 1 "2026-12-02" "melon 0.5.0" "Melon Manual"
 .SH NAME
 melon \- declarative frontend for CMake-based native builds
 .SH SYNOPSIS
@@ -94,9 +94,13 @@ Run the full semantic analysis pipeline over
 and report any semantic diagnostics (unknown identifiers, type
 mismatches, illegal property values, and so on).
 .SS graph \fIFILE\fR
-Run semantic analysis and the graph\-lowering pass, then print the
-lowered semantic build graph for
+Run semantic analysis and the configure step, then print the lowered,
+fully-resolved build graph for
 .IR FILE .
+Accepts the same
+.BR \-D ", " \-\-compiler ", " \-\-host\-os ", and " \-\-host\-arch
+options as
+.BR backend .
 .SS explain \fICODE\fR
 Print the title and description of a diagnostic code. Useful for understanding what a given diagnostic means without grepping
 .B include/Melon/Diagnostics/ErrorCodes.hpp .
@@ -112,16 +116,31 @@ and emit the build files for the selected backend.
 .RS
 .TP
 .BR \-\-name ", " \-\-backend ", " \-b " " \fINAME\fR
-Backend to emit. Currently only
+Backend to emit:
 .B cmake
-is supported. Defaults to
-.BR cmake .
+(default) or
+.BR ninja .
 .TP
 .BR \-o ", " \-\-output " " \fIPATH\fR
 Write the generated build file to
 .IR PATH
 instead of standard output. Intermediate directories are created if
 needed.
+.TP
+.BR \-D " " \fINAME=VALUE\fR
+Override a declared option. Repeatable; the value is type-checked against
+the option's declaration. Unknown option names are an error (C002).
+.TP
+.BR \-\-compiler " " \fINAME\fR
+Compiler id or path used for feature checks and
+.BR compiler.*
+facts. Defaults to $CXX, then c++.
+.TP
+.BR \-\-host\-os " " \fIOS\fR
+Override host.os (linux, macos, windows) for cross builds.
+.TP
+.BR \-\-host\-arch " " \fIARCH\fR
+Override host.arch (x86_64, arm64, ...) for cross builds.
 .RE
 .SH EXIT STATUS
 .TP
@@ -147,6 +166,12 @@ Generate CMake from a Melon project and write it to disk:
 .PP
 .RS
 .B melon backend \-\-name cmake project.melon \-o CMakeLists.txt
+.RE
+.PP
+Emit Ninja with an option override:
+.PP
+.RS
+.B melon backend \-\-name ninja \-Dasan=false project.melon \-o build.ninja
 .RE
 .PP
 Render plain\-text help for piping into a pager:

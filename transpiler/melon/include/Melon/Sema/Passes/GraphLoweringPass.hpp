@@ -1,12 +1,14 @@
 #pragma once
 
-#include <functional>
-#include <optional>
+#include <filesystem>
 #include <unordered_map>
+#include <vector>
 
 #include <Melon/AST/ASTVisitor.hpp>
 #include <Melon/AST/TranslationUnit.hpp>
 
+#include <Melon/Eval/ConfigContext.hpp>
+#include <Melon/Eval/Evaluator.hpp>
 #include <Melon/Graph/BuildGraph.hpp>
 #include <Melon/Graph/GraphContext.hpp>
 #include <Melon/Lexer/SourceSpan.hpp>
@@ -15,19 +17,44 @@ namespace Melon
 {
 
 struct ArrayNode;
+struct SubdirNode;
+
+//
+// lowers the resolved AST into the concrete BuildGraph. This pass *is* the
+// configure step: it evaluates options, variables, conditionals,
+// interpolation, feature checks, and dependency probes in source order and
+// keeps only the taken branches. What remains is a flat, concrete graph.
+//
 
 class GraphLoweringPass final : public ASTVisitor
 {
 public:
-  explicit GraphLoweringPass(GraphContext& context);
+  //
+  // one parsed .melon file participating in the build. `children` maps each
+  // subdir statement to the index of the unit it loaded.
+  //
 
-  auto run(TranslationUnit& unit) -> BuildGraph;
+  struct Unit
+  {
+    TranslationUnit* unit = nullptr;
+
+    std::filesystem::path dir;
+
+    const std::unordered_map<const SubdirNode*, size_t>* children = nullptr;
+  };
+
+  GraphLoweringPass(GraphContext& context, ConfigContext& config,
+                    std::vector<Diagnostic>& diagnostics);
 
   //
-  // visitors
+  // units[0] is the root file; every other entry was loaded via subdir.
   //
+
+  auto run(const std::vector<Unit>& units) -> BuildGraph;
 
   void visit_project(ProjectNode& node) override;
+
+  void visit_target(TargetNode& node) override;
 
   void visit_property(PropertyNode& node) override;
 
@@ -41,69 +68,95 @@ public:
 
   void visit_conditional(ConditionalNode& node) override;
 
-  void visit_include(IncludeNode& node) override;
+  void visit_dependency(DependencyNode& node) override;
 
-  void visit_fetch_content(FetchContentNode& node) override;
+  void visit_generate(GenerateNode& node) override;
 
-  void visit_package(PackageNode& node) override;
+  void visit_test(TestNode& node) override;
 
-private:
-  //
-  // phase 1:
-  // target declarations
-  //
+  void visit_subdir(SubdirNode& node) override;
 
-  auto lower_target_declaration(TargetNode& node) -> void;
+  void visit_install_headers(InstallHeadersNode& node) override;
 
-  auto lower_target_declarations(const StatementList& statements) -> void;
-
-  //
-  // helpers
-  //
-
-  auto lower_string_array(ArrayNode* array) -> std::vector<std::string>;
-
-  //
-  // walks the array literal stored on `node.value`, rendering each element
-  // via render_string (which understands both plain LiteralNode strings and
-  // InterpolatedStringNode segments) and handing the result + element span
-  // to `emit`. Silently no-ops if `node.value` is not an array. Centralises
-  // what used to be six near-identical loops in visit_property.
-  //
-
-  auto collect_strings(PropertyNode&                                          node,
-                       const std::function<void(std::string, SourceSpan)>& emit) -> void;
-
-  auto target_declaration(ExpressionNode* expression) -> TargetNode*;
-
-  auto expression_to_string(ExpressionNode* expression) -> std::string;
-
-  auto lower_directive(StatementNode* statement) -> std::optional<BuildDirective>;
-
-  auto lower_directives(const StatementList& statements) -> std::vector<BuildDirective>;
-
-  auto absorb_directive(StatementNode* statement) -> void;
+  void visit_install_data(InstallDataNode& node) override;
 
 private:
+  auto walk(const StatementList& statements) -> void;
+
+  auto prescan_languages(const TranslationUnit& root) -> std::vector<std::string>;
+
+  auto lower_project_property(PropertyNode& node) -> void;
+
+  auto lower_target_property(PropertyNode& node) -> void;
+
+  auto lower_deps(PropertyNode& node) -> void;
+
+  auto resolve_dependency_node(DependencyNode& node) -> void;
+
+  auto wire_pending() -> void;
+
+  auto apply_project_defaults() -> void;
+
+  auto emit_error(DiagnosticCode code, SourceSpan span, const std::string& message,
+                  const std::string& help = "") -> void;
+
+  //
+  // a deps entry wired after the whole walk: forward references and
+  // targets inside conditionals resolve against the final shell set.
+  //
+
+  struct PendingDep
+  {
+    BuildTarget* consumer = nullptr;
+
+    InternedString name;
+
+    Visibility visibility = Visibility::Private;
+
+    SourceSpan span;
+  };
+
+  struct PendingTest
+  {
+    TestCase* test = nullptr;
+
+    InternedString target_name;
+
+    SourceSpan span;
+  };
+
   GraphContext& m_context;
+
+  ConfigContext& m_config;
+
+  Evaluator m_evaluator;
+
+  std::vector<Diagnostic>& m_diagnostics;
 
   BuildGraph m_graph;
 
   BuildTarget* m_current_target = nullptr;
 
+  std::filesystem::path m_current_dir;
+
+  const std::vector<Unit>* m_units = nullptr;
+
+  size_t m_current_unit = 0;
+
+  std::unordered_map<std::string, BuildTarget*> m_target_by_name;
+
+  std::unordered_map<std::string, ExternalDependency*> m_dependency_by_name;
+
   //
-  // target lookup table
+  // generate outputs currently visible, mapped to their rule for edge
+  // wiring. Keys are the build-dir-relative output paths.
   //
 
-  std::unordered_map<TargetNode*, BuildTarget*> m_targets;
+  std::unordered_map<std::string, const GenerateRule*> m_generate_outputs;
 
-  //
-  // graph target -> ast target
-  //
-  // used for phase 2 property/dependency lowering
-  //
+  std::vector<PendingDep> m_pending_deps;
 
-  std::unordered_map<BuildTarget*, TargetNode*> m_ast_targets;
+  std::vector<PendingTest> m_pending_tests;
 };
 
 } // namespace Melon

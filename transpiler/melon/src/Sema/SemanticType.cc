@@ -22,6 +22,9 @@ auto semantic_type_name(SemanticType type) -> std::string_view
     case SemanticType::Identifier:
       return "identifier";
 
+    case SemanticType::Any:
+      return "any";
+
     case SemanticType::Array:
       return "array";
   }

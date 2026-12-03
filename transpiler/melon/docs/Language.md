@@ -1,12 +1,26 @@
 # Melon Language Reference
 
-This document specifies the syntax and semantics of the Melon DSL. It is the contract a Melon source file is held to by the lexer, parser, and semantic analyzer. For the implementation details that enforce this contract, see `Internals.md`.
+This document specifies the syntax and semantics of the Melon DSL. It is
+the contract a Melon source file is held to by the lexer, parser, semantic
+analyzer, and configure step. For the implementation details that enforce
+this contract, see `Internals.md`. The design rationale and the migration
+table from the retired v1 language live in `Spec-v2.md`.
+
+The model in one paragraph (v2, now simply the Melon standard):
+
+> **Melon is the configure step.** Options, variables, conditions, host and
+> compiler facts, feature checks, dependency discovery, and fetches are all
+> evaluated by the transpiler at transpile time. What reaches a backend is a
+> flat, concrete build graph — no control flow, no variables, no unresolved
+> names — so the same source emits idiomatic CMake or a directly executable
+> Ninja file.
 
 ## 1. Lexical Structure
 
-### 1.1 Encoding and Whitespace
+### 1.1 Encoding and whitespace
 
-Source files are UTF-8 text. Whitespace (` `, `\t`, `\r`, `\n`) and line comments are not significant beyond token separation. CRLF is normalized to LF.
+Source files are UTF-8 text. Whitespace and line comments are not
+significant beyond token separation. CRLF is normalized to LF.
 
 ### 1.2 Comments
 
@@ -19,48 +33,75 @@ Both forms run to end of line. Block comments are not supported.
 
 ### 1.3 Literals
 
-| Form              | Example         | Type    |
-|-------------------|-----------------|---------|
-| String            | `"hello"`       | String  |
-| Integer           | `42`            | Number  |
-| Boolean           | `true`, `false` | Boolean |
+| Form    | Example           | Type    |
+|---------|-------------------|---------|
+| String  | `"hello"`         | String  |
+| Integer | `42`              | Number  |
+| Boolean | `true`, `false`   | Boolean |
+| Array   | `["a", "b"]`      | Array   |
 
-String escapes: `\n`, `\t`, `\r`, `\\`, `\"`. Any other escape is rejected (`L003`).
+String escapes: `\n`, `\t`, `\r`, `\\`, `\"`, `\$` (a literal `$`; use `\${`
+for a literal `${`). Any other escape is rejected (`L003`).
 
-String literals support interpolation. Any `${name}` substring is rendered into the generated CMake as a literal `${name}`; CMake substitutes at configure time. `name` must be a simple identifier (no qualified names, no expressions). Names that do not resolve to a Melon symbol produce a warning, not an error, because they may refer to a CMake variable created inside a `raw` block. Typo suggestions are still surfaced (`S002`).
+Arrays are homogeneous (`S005`), may not nest (`S007`), and allow a trailing
+comma. Two relaxations exist: `deps` arrays mix identifiers and strings, and
+string arrays accept array-valued elements (a `let` variable holding a list,
+or `<gen>.outputs`) which splice at evaluation.
+
+### 1.4 Interpolation
+
+String literals support `${path}` interpolation, resolved at transpile time
+against Melon symbols only:
 
 ```
 let prefix = "/opt"
 include_dirs [ "${prefix}/include" ]
-message "configuring with prefix=${prefix}"
+message "configuring ${project.name} ${project.version}"
 ```
 
-### 1.4 Identifiers
+A path is a dotted name with an optional index: `${name}`, `${host.os}`,
+`${project.version}`, `${catch2.found}`, `${parser.outputs[0]}`. Resolution
+rules:
 
-`[A-Za-z_][A-Za-z0-9_]*`. Identifiers may not consist of underscores alone (`L004`). Keywords may not be used in identifier position (`E014`).
+- Bare names resolve to `option`/`let` values.
+- Dotted forms resolve to the attribute namespaces (`host`, `compiler`,
+  `project`), a dependency's `.found`, or a generate block's `.outputs`.
+- Values render to text: strings verbatim, booleans `true`/`false`, numbers
+  decimal, arrays space-joined (an index selects one element).
+- Unresolved paths are hard errors (`S002`). There is no pass-through to
+  backend variables — write those in a `raw` block.
 
-### 1.5 Keywords
+### 1.5 Identifiers
+
+`[A-Za-z_][A-Za-z0-9_]*`. Identifiers may not consist of underscores alone
+(`L004`). Keywords may not be used in identifier position (`E014`). Target
+names are globally unique across the project and all `subdir` files; there
+are no namespaces and no `::` qualification in Melon.
+
+### 1.6 Keywords
 
 ```
-project   namespace   executable   static_library   shared_library
-interface public      private      raw              if          else
-option    let         message      include          fetch_content
-package   true        false        and              or          not
+project    executable  static_library  shared_library  interface
+public     private     raw             if              else
+option     let         message         dependency      check
+generate   test        subdir          install_headers install_data
+true       false       and             or              not
 ```
 
-### 1.6 Punctuation and Operators
+### 1.7 Punctuation and operators
 
 ```
-{ } [ ] ( )  ,  :  ::  =
-==  !=  <  >  <=  >=
-&&  ||  !
+{ } [ ] ( ) , : = . +
+== != < > <= >= && || !
 ```
 
-Stray `&` or `|` are rejected; use `&&`/`||` or `and`/`or`.
+`+` concatenates two arrays or two strings at transpile time. Stray `&` or
+`|` are rejected; use `&&`/`||` or `and`/`or`.
 
-## 2. Top-Level Structure
+## 2. File Structure and Subdirectories
 
-A translation unit is a sequence of top-level statements. The expected shape is one `project` block. Statements outside any project are accepted by the parser but rarely meaningful.
+A root `.melon` file contains exactly one `project` block and nothing else
+(`S021`). The conventional filename is `melon.build`.
 
 ```
 project "name" {
@@ -68,330 +109,327 @@ project "name" {
 }
 ```
 
-### 2.1 Statement Scope Matrix
+`subdir "tests"` executes `tests/melon.build` at that point:
 
-| Statement           | Top level | Inside `project`/`namespace` | Inside target body |
-|---------------------|:---------:|:----------------------------:|:------------------:|
-| `project`           | yes       | no                           | no                 |
-| `namespace`         | yes       | yes                          | no                 |
-| target declarations | yes       | yes                          | no                 |
-| `option`            | yes       | yes                          | no                 |
-| `let`               | yes       | yes                          | no                 |
-| `message`           | yes       | yes                          | yes                |
-| `if` / `else`       | yes       | yes                          | yes                |
-| `raw { ... }`       | yes       | yes                          | yes                |
-| `include`           | yes       | yes                          | yes                |
-| `fetch_content`     | yes       | yes                          | yes                |
-| `package`           | yes       | yes                          | no                 |
-| property assignment | no        | yes (standards only)         | yes                |
+- The child file is parsed with the same symbol table and configuration;
+  options and `let` variables flow downward.
+- Child files contain no `project` block (`S021`).
+- Relative paths in the child re-root to the child's directory.
+- The result is one flat build graph — one output file per backend.
 
-The parser does not currently reject statements based on scope; the semantic and graph passes do that downstream. Authoring outside the table above is undefined.
+Discovery is unconditional: every `subdir` statement found in the source is
+loaded at parse time, even inside a conditional whose branch is not taken.
 
-## 3. Projects and Namespaces
+## 3. Project Properties
 
-```
-project "engine" {
-    namespace render {
-        static_library "core" { ... }
-    }
-}
-```
-
-A namespace introduces a new lexical scope. Symbols declared inside are addressable from outside via `::`:
-
-```
-depends [ render::core ]
-```
-
-Duplicate target names in the same scope are an error (`S001`). The same name in two different namespaces is legal.
-
-## 4. Targets
-
-### 4.1 Target Kinds
-
-```
-executable      "name" { ... }
-static_library  "name" { ... }
-shared_library  "name" { ... }
-interface       "name" { ... }
-```
-
-`interface` declares a CMake `INTERFACE` library: it carries usage requirements but produces no compiled artefact. It cannot accept `sources`.
-
-### 4.2 Target Body
-
-A target body is a sequence of property assignments, plus any of the statement-scope rows from section 2.1 marked "yes" for target.
-
-```
-executable "app" {
-    sources       [ "src/main.cpp" ]
-    include_dirs  public  [ "include" ]
-    defines              [ "APP_VERSION=\"1.0\"" ]
-    depends              [ core ]
-}
-```
-
-## 5. Properties
-
-### 5.1 Built-in Properties
-
-| Property            | Element type | Visibility | Scope            | Notes                                                |
-|---------------------|--------------|------------|------------------|------------------------------------------------------|
-| `sources`           | String[]     | no         | target           | File paths.                                          |
-| `include_dirs`      | String[]     | yes        | target           | Directory paths.                                     |
-| `defines`           | String[]     | yes        | target           | Preprocessor definitions (`"NAME"` or `"NAME=value"`). |
-| `depends`           | Identifier[] | yes        | target           | Names must resolve to target symbols.                |
-| `compile_options`   | String[]     | yes        | target           | Raw compiler flags (`"-Wall"`).                      |
-| `link`              | String[]     | yes        | target           | Raw library names for `target_link_libraries`.       |
-| `aliases`           | String[]     | no         | target (library) | Each becomes `add_library(<alias> ALIAS <target>)`. Suppressed on executables. |
-| `cpp_standard`      | Number       | no         | project, target  | Project scope → `set(CMAKE_CXX_STANDARD N)`. Target scope → `set_target_properties(target PROPERTIES CXX_STANDARD N)`. |
-| `c_standard`        | Number       | no         | project, target  | Same shape as `cpp_standard` for `C_STANDARD`.       |
-| `fortran_standard`  | Number       | no         | project, target  | Same shape for `Fortran_STANDARD`.                   |
-
-Unknown property names produce `S003` with a typo suggestion.
-
-### 5.1.1 Distinction Between `depends` and `link`
-
-Both lower to `target_link_libraries`, but `depends` takes Melon-declared target symbols (validated at sema time, supporting cross-namespace qualified names) while `link` takes raw strings passed straight to CMake (system libraries, imported targets like `fmt::fmt`, or anything CMake's link layer accepts). Use `depends` for Melon-tracked targets and `link` for everything else.
-
-### 5.2 Visibility Modifiers
-
-Visibility appears between the property name and its value:
-
-```
-include_dirs public  [ "include" ]
-include_dirs private [ "src/internal" ]
-defines      interface [ "PUBLIC_API_V2" ]
-```
-
-Allowed keywords: `public`, `private`, `interface`. Omitting the keyword uses the property's default visibility (private for the implementation-affecting properties).
-
-### 5.3 Values
-
-A property value is one of:
-
-- a scalar literal (string, integer, boolean),
-- an identifier or qualified identifier,
-- an array literal `[ e1, e2, ... ]`.
-
-Trailing commas are allowed. Arrays must be homogeneous (`S005`). Arrays may not nest (`S007`).
-
-### 5.4 Glob Patterns in `sources`
-
-Entries in `sources [ ... ]` may use shell-style wildcards. Resolution happens at graph-validation time, *before* any backend runs — every backend sees an identical, expanded list of concrete file paths. No backend emits `file(GLOB)` or wildcard rules of its own.
-
-| Wildcard | Meaning |
-|---|---|
-| `*` | Any run of characters inside a single path segment. Does not cross `/`. |
-| `?` | Exactly one character inside a single path segment. |
-| `**` | Zero or more whole path segments. Must be its own segment in the pattern. |
-
-Examples:
-
-```
-sources [ "src/*.cc" ]               // src/main.cc, src/utils.cc; not src/foo/bar.cc
-sources [ "src/**/*.cc" ]            // every .cc anywhere under src/, recursively
-sources [ "test/test_?.cc" ]         // test_a.cc, test_b.cc; not test_long.cc
-sources [ "src/main.cc",             // mix literal and pattern entries freely
-          "src/codegen/**/*.cpp" ]
-```
-
-A pattern that matches zero files produces a Warning-severity `G006 NoGlobMatch` and is dropped from the source list (so the missing entry is not double-counted as a `G003 MissingSourceFile`). Use `--suppress G006` to silence intentional empty matches (e.g. a platform-gated source set on a platform where the directory is absent).
-
-Bracket character classes (`[abc]`) and brace alternation (`{a,b}`) are not supported. Patterns are resolved against the directory holding the `.melon` source file; relative segments are rooted there.
-
-## 6. Variables and Options
-
-```
-let  <name> = <expression>
-option <name> = <default> ["description"]
-```
-
-`let` lowers to a CMake `set(name value)`; `option` lowers to a CMake `option(name "description" ON|OFF)`. The description string is optional but recommended; it surfaces in CMake GUIs. Defaults for `option` must resolve to a boolean.
-
-## 7. Messages
-
-```
-message "configuring app"
-message build_mode
-```
-
-The argument is any expression. Strings emit a literal `message(STATUS "...")`; identifiers emit `message(STATUS "${name}")`-style expansion at the CMake layer (depending on how the value is rendered by the backend).
-
-## 8. Conditionals
-
-```
-if <expression> {
-    <statements>
-} else {
-    <statements>
-}
-```
-
-The `else` branch is optional. The condition is an expression evaluated by CMake's `if()`.
-
-### 8.1 Condition Operators
-
-| Family     | Melon             | Precedence (highest = tightest) |
-|------------|-------------------|---------------------------------|
-| Atom       | `name`, `"..."`, `42`, `true`, `(expr)`, `ns::name` | 5 |
-| Unary      | `!x`, `not x`     | 4                               |
-| Comparison | `<`, `>`, `<=`, `>=` | 3                            |
-| Equality   | `==`, `!=`        | 2                               |
-| AND        | `&&`, `and`       | 1                               |
-| OR         | `\|\|`, `or`      | 0                               |
-
-Binary operators are left-associative. Use parentheses to override grouping.
-
-### 8.2 Examples
-
-```
-if enable_tests && !enable_examples { ... }
-
-if target_os == "Linux" and max_threads >= 4 { ... }
-
-if (enable_tests or enable_examples) and target_os != "Windows" { ... }
-```
-
-The CMake form emitted by the backend is documented in `Internals.md` section 6.
-
-## 9. Includes and Fetched Content
-
-### 9.1 `include`
-
-```
-include "cmake/sanitizers.cmake"
-```
-
-Emits `include("cmake/sanitizers.cmake")` at the same scope. Useful for stitching a hand-written CMake fragment into a Melon-generated build.
-
-### 9.2 `fetch_content`
-
-```
-fetch_content Catch2 {
-    url "https://github.com/catchorg/Catch2.git"
-    tag "v3.8.1"
-}
-```
-
-Recognized keys (Melon → CMake):
-
-| Melon                          | CMake               |
-|--------------------------------|---------------------|
-| `url`, `git`, `repository`     | `GIT_REPOSITORY`    |
-| `tag`, `branch`, `ref`, `commit` | `GIT_TAG`         |
-| `hash`                         | `URL_HASH`          |
-
-Unrecognized keys are passed through with their name uppercased (e.g. `subdir "foo"` becomes `SUBDIR "foo"`). This is intentional escape valve, not contract; rely on it sparingly.
-
-### 9.3 `package`
-
-```
-package "fmt"
-package "Boost"
-```
-
-Lowers to a `find_package(<name> REQUIRED)` call. The current syntax has no spelling for optional packages, version constraints, or component lists; those will land as a future block-form (`package "Boost" { components [ ... ] }`) without breaking the simple form. Use `raw { find_package(...) }` until then.
-
-## 10. Raw Blocks
-
-A raw block is verbatim CMake escaped from the rest of the language. Use it for constructs Melon does not yet model.
-
-```
-raw {
-    if(NOT CMAKE_BUILD_TYPE)
-        set(CMAKE_BUILD_TYPE Debug CACHE STRING "Build type" FORCE)
-    endif()
-}
-```
-
-### 10.1 Raw-Block Directives
-
-Inside a raw block, lines beginning with `@` are preprocessor directives consumed at lower-time, not emitted:
-
-| Directive               | Effect                                                                 |
-|-------------------------|------------------------------------------------------------------------|
-| `@WS:N`                 | Strip leading whitespace from every subsequent line; prepend N spaces. |
-| `@WS:off`               | Clear an active `@WS:N`.                                               |
-| `@FORMAT:on` / `@FORMAT:off` | Emit `# cmake-format: on` / `# cmake-format: off` sentinels.     |
-| `@LINT:disable <rule>`  | Emit `# cmake-lint: disable=<rule>`.                                   |
-
-Unknown directives raise `P001` with a typo suggestion. Malformed arguments raise `P002`. A directive that has no effect (e.g. `@WS:N` superseded before any code line) raises `P003` as a warning.
-
-## 11. Diagnostics
-
-Every diagnostic carries a stable code, a primary span (the offending text), optional secondary spans, optional notes, and an optional help line. Code prefixes:
-
-| Prefix | Origin               |
-|--------|----------------------|
-| `L`    | Lexer                |
-| `E`    | Parser               |
-| `S`    | Semantic analysis    |
-| `G`    | Graph validation     |
-| `B`    | Backend validation   |
-| `P`    | Raw-block preprocessor |
-
-The full code list (with descriptions) lives in `include/Melon/Diagnostics/ErrorCodes.hpp`. Several diagnostics include Levenshtein-based typo suggestions: `S002`, `S003`, `S008`, `S009`, `P001`.
-
-`S002` (unresolved identifier) is emitted at **Warning** severity unless an exact-name target exists elsewhere in the project, in which case it is upgraded to **Error** with a qualified-name fix-it. Warnings print but do not halt the pipeline; this lets references to CMake variables created inside raw blocks (e.g. `${CMAKE_BUILD_TYPE}`, bare `MELON_SANITIZER_FLAGS`) pass through without requiring shim declarations. Typo hints still surface in both severities.
-
-`B003` (unsupported backend feature) is emitted by backends — currently only the Ninja backend — when they encounter a Melon construct they cannot express. The diagnostic points at the source span, the help line suggests using `--name cmake`, and the build proceeds with an inline `# skipped` comment in the generated file. `--Werror` upgrades these to errors.
-
-### 11.1 Diagnostic Control Flags
-
-The diagnostic stream is filtered before rendering. Every CLI command honours these global flags:
-
-| Flag | Effect |
-|---|---|
-| `--suppress CODE` (alias `-W CODE`) | Silence every diagnostic with this code. Repeat for multiple codes. Codes are case-insensitive. |
-| `--Werror` / `--warnings-as-errors` | Upgrade Warning to Error. Exit code flips from 0 to 1 if any warning survives the filter. |
-| `--no-warnings` | Hide every Warning. Errors and notes still print. |
-| `--no-notes` | Hide every Note. Errors and warnings still print. |
-
-Code suppression wins over `--Werror`: `--Werror --suppress S002` does not upgrade S002, it drops it entirely.
-
-### 11.2 `melon explain CODE`
-
-```
-$ melon explain S002
-[S002] unresolved identifier
-
-identifier could not be resolved
-```
-
-Prints the title and one-line description for a code. Use this when a diagnostic surfaces a code you do not recognise — the output points you at the right section of this document and `include/Melon/Diagnostics/ErrorCodes.hpp`.
-
-## 12. Backends
-
-Melon currently supports two backends, selected via `--name`:
-
-| Backend | Output | When to use |
+| Property | Type | Notes |
 |---|---|---|
-| `cmake` (default) | `CMakeLists.txt` | Whenever you want full Melon semantics. Everything in this document maps to something. |
-| `ninja` | `build.ninja` | Direct executor output. Accepts a strict subset — sources, include_dirs, defines, compile_options, link, depends, aliases, and standards. Everything else (`option`, `let`, `message`, `if`, `raw`, `fetch_content`, `package`, conditional target properties) emits a `# skipped` comment in the output. Best for projects whose flags and dependencies are static. |
+| `version` | String | Exposed as `project.version`. |
+| `languages` | Identifier[] | Subset of `c`, `cpp`, `fortran`. Selects toolchains for checks and backend rules. Must appear unconditionally in the project block. |
+| `c_std` / `cpp_std` / `fortran_std` | Number | Project-wide default; per-target override. |
+| `pic` | Boolean | Project-wide default position-independent code (non-interface targets). |
 
-The implementation details of each backend, including the CMake `if()` mapping table and the Ninja propagation/skip rules, live in `Internals.md` §6.3 (CMake) and §6.5 (Ninja). For the architectural framing (validation-then-emit split, the subset model, how to add a backend), see `Backends.md`.
+## 4. Options
 
-## 13. Determinism
+```
+option asan   : bool   = true  "Enable AddressSanitizer"
+option mode   : choice ["debug", "release"] = "debug"
+option jobs   : int    = 8
+option prefix : string = "/usr/local"
+```
 
-The same source file always produces the same generated CMake, modulo the timestamp header. Maps are sorted, iteration order is stable, and the graph normalization pass canonicalizes paths and orders dependencies. Do not rely on iteration ordering of unordered containers in tests; rely on the rendered output.
+- The default must be a literal matching the declared type (`S012`); a
+  `choice` default must be one of the listed values (`S013`).
+- The description string is optional and recommended.
+- Overrides come from the CLI: `melon backend file.melon -Dasan=false
+  -Dmode=release`. Overrides are type-checked (`C003`); naming an
+  undeclared option is an error (`C002`).
 
-## 14. What Melon Is Not
+## 5. Variables
 
-- Not Turing-complete. There is no loop construct, no function definition, no arithmetic in expressions outside conditions.
-- Not a package manager. `fetch_content` is a thin shim over CMake's `FetchContent_Declare`; there is no resolver, no lockfile.
-- Not a CMake replacement. Anything Melon cannot express belongs in a `raw` block. The escape hatch is the design, not a workaround.
+```
+let warnings = ["-Wall", "-Wextra"]
+let strict   = warnings + ["-Wpedantic"]
+```
 
-For the 3rd bullet point, take the example of the CMake syntax `enable_testing()`. If we were to directly conform melon syntax to mirror cmake, then it is obvious that we are not building a **modular** backend emitting infrastructure anymore, but rather a simpler syntax catered for cmake only. Hence, not all features and semantics of all backends can be emitted through melon. The raw block is supposed to provide us a way to write it in the a melon file explicitly (that allows for easier code reviews and revisions) while allowing for any backend specific syntax to "exist" in the DSL.
+`let` declares a transpile-time constant, never emitted to any backend.
+Evaluation is top-down: a name is visible only after its declaration (`C004`
+on use-before-declaration), and redeclaration is an error (`S011`). A `let`
+inside a taken conditional branch is visible from that point on.
 
-You may ask then why are some elements of melon eerily similar to cmake (like `fetch_content`, `message`, etc.) and the explanation for that boils down to 2 simple reasons:
+## 6. Expressions and Conditions
 
-1. The above syntax though similar to CMake, abides by my vision for the DSL syntax (declarative and clear).
-2. It conveys the fact that we can write near identical CMake code (but much cleaner) in the DSL (once a person familiar with CMake reads melon, their mind should be blown)
+### 6.1 Operators
 
-> [!NOTE]
-> 
-> Of course I intend to write backend emitters for other build system languages, but
-> as such CMake is the primary emitter and all my findings and justifications rely
-> solely on it for now.
->
+| Family | Melon | Precedence (tightest last) |
+|---|---|---|
+| OR | `\|\|`, `or` | 0 |
+| AND | `&&`, `and` | 1 |
+| Equality | `==`, `!=` | 2 |
+| Comparison | `<`, `>`, `<=`, `>=` | 3 |
+| Concat | `+` | 4 |
+| Unary | `!x`, `not x` | 5 |
+| Atom | literals, `name`, `a.b`, `check ...`, `(expr)`, `[...]` | 6 |
+
+Binary operators are left-associative.
+
+### 6.2 Typing and truthiness
+
+- `==`/`!=` compare numbers numerically, strings and booleans by value.
+  Cross-type comparison is an error (`S015`).
+- `<`/`>`/`<=`/`>=` apply to numbers, and to version-shaped strings
+  (`\d+(\.\d+)*`), which compare component-wise (`S015` otherwise).
+- `and`/`or`/`not` require boolean operands (`S019`).
+- In condition position (the operand of `if`), non-boolean values use
+  truthiness: empty string/array and `0` are false.
+
+### 6.3 Attributes
+
+| Attribute | Type | Meaning |
+|---|---|---|
+| `project.name` / `project.version` | String | Project metadata. |
+| `host.os` | String | `linux`, `macos`, `windows`. Override: `--host-os`. |
+| `host.arch` | String | `x86_64`, `arm64`, ... Override: `--host-arch`. |
+| `compiler.id` | String | `gcc`, `clang`, `apple-clang`, `msvc`, `unknown`. |
+| `compiler.version` | String | Detected version. Override compiler: `--compiler`. |
+| `<dep>.found` | Boolean | Whether the dependency was located (§8). |
+| `<gen>.outputs` | String[] | Output paths of a `generate` block (§9). |
+
+Anything else is `S016`.
+
+### 6.4 Feature checks
+
+```
+if check has_header "unistd.h" {
+    defines private ["HAVE_UNISTD_H"]
+}
+let have_sse = check has_flag "-msse4.2"
+```
+
+Check kinds: `has_header`, `has_function`, `has_flag` (`S017` on unknown
+kinds; the argument must be a string). The transpiler compiles a probe
+snippet with the project's toolchain and caches the result; a failed probe
+is `false`, never an error. If no usable compiler is found, checks evaluate
+to `false` with a single `C001` warning.
+
+### 6.5 Conditionals
+
+```
+if asan and not tsan {
+    ...
+} else {
+    ...
+}
+```
+
+The condition is evaluated at transpile time; only the taken branch lowers.
+Conditionals may appear anywhere statements or target properties may appear.
+
+## 7. Targets
+
+```
+executable "app" { ... }
+static_library "core" { ... }
+shared_library "plugin" { ... }
+interface "sanitizers" { ... }
+```
+
+`interface` declares usage requirements with no compiled artifact; it
+rejects `sources` (`S018`). Duplicate target names are `S001`.
+
+### 7.1 Target properties
+
+| Property | Element type | Visibility | Notes |
+|---|---|---|---|
+| `sources` | String[] (globs ok) | no | Files; expanded at transpile time. May splice `<gen>.outputs`. |
+| `include_dirs` | String[] | yes | |
+| `defines` | String[] | yes | `"NAME"` or `"NAME=value"`. |
+| `compile_options` | String[] | yes | |
+| `link_options` | String[] | yes | Raw linker flags. |
+| `deps` | mixed | yes | Identifiers name targets or dependencies; strings are raw system libraries (`"m"`, `"Catch2::Catch2"`). |
+| `aliases` | String[] | no | Alternate names for libraries (dropped on executables by the CMake backend). |
+| `c_std` / `cpp_std` / `fortran_std` | Number | no | Overrides the project default. |
+| `pic` | Boolean | no | Overrides the project default. |
+| `output_name` | String | no | Basename of the produced artifact. |
+| `install` | Boolean | no | Emit install rules for this artifact (§10). |
+
+Unknown properties produce `S003` with a typo suggestion; a property used in
+the wrong scope is rejected the same way. Visibility defaults to `private`;
+a visibility modifier on a property that does not support it is `S004`.
+
+### 7.2 Globs in `sources`
+
+`*` matches within a path segment, `?` one character, `**` zero or more
+whole segments (recursive). Globs expand at transpile time against the
+directory holding the declaring `.melon` file. Zero-match patterns warn
+(`G006`) and are dropped.
+
+## 8. Dependencies
+
+```
+dependency "nlohmann_json"                               # system, required
+dependency "boost" {
+    version    ">=1.80"
+    components ["filesystem", "system"]
+    links      ["Boost::filesystem", "Boost::system"]
+    required   false
+}
+dependency "catch2" {
+    fetch {
+        git "https://github.com/catchorg/Catch2.git"
+        tag  "v3.8.1"
+    }
+    links ["Catch2::Catch2WithMain"]
+}
+```
+
+A `dependency` declares an external dependency and binds its lowercased name
+as a symbol usable in `deps` and as `<name>.found`.
+
+- **System** dependencies are probed at transpile time via `pkg-config`
+  (exists, modversion, cflags, libs). The CMake backend additionally emits
+  `find_package(<package> [version] [REQUIRED] [COMPONENTS ...])` and links
+  the `links` names (default `<name>::<name>`). The Ninja backend bakes the
+  probed flags into consumers; a missing *required* dependency is an error
+  there (`B005`) because Ninja has no discovery of its own.
+- **Fetched** dependencies are cloned at transpile time into
+  `.melon/deps/<name>` (`git clone --depth 1 --branch <tag>`; failures are
+  `G008`; `url`/`hash` archive fetch is reserved). The CMake backend emits
+  `add_subdirectory` for the fetched tree. The Ninja backend can only fold
+  fetched projects that ship their own `melon.build` (`B003` otherwise).
+- `version` constraints (`>=`, `<=`, `==`, `>`, `<`) are checked against the
+  probed version when one is found (`G009` for required mismatches; optional
+  mismatches mark the dependency not-found).
+
+## 9. Generated Sources
+
+```
+generate parser {
+    inputs  ["src/grammar.y"]
+    outputs ["parser.tab.cc", "parser.tab.hh"]
+    command "bison -d ${inputs} -o ${outputs[0]} --defines=${outputs[1]}"
+}
+
+executable "app" {
+    sources ["src/main.cc"] + parser.outputs
+}
+```
+
+A `generate` block declares a command edge: concrete inputs, outputs
+relative to the build directory, and a command string with `${inputs}` /
+`${outputs}` / `${outputs[N]}` interpolation. The name binds a symbol;
+`<name>.outputs` splices into `sources` and wires the ordering edge. A block
+requires `outputs` and `command` (`E004`).
+
+## 10. Tests and Install
+
+```
+test "lexer" {
+    run     lexer_tests
+    args    ["--verbose"]
+    timeout 30
+}
+```
+
+`run` names an executable target (`S006` otherwise); `args` and `timeout`
+(seconds) are optional. Registering any test enables the backend's test
+infrastructure (CTest, a `test` phony).
+
+```
+executable "melon" { install true }
+install_headers ["include/melon"]
+install_data ["docs/melon.1"] dir "share/man/man1"
+```
+
+- `install true` installs the artifact to the default location (`bin` for
+  executables, `lib` for libraries).
+- `install_headers` installs files or directories (structure preserved) to
+  the include root.
+- `install_data` installs files; `dir` is required (`E027`) and interpreted
+  relative to the install prefix.
+- Install files must exist at transpile time (`G003`).
+
+## 11. Raw Blocks
+
+```
+raw cmake {
+    # cmake-format: off
+    include(CPack)
+}
+
+raw ninja {
+    pool link_pool
+      depth = 2
+}
+```
+
+- The backend tag is mandatory (`E020`). A block is emitted only when the
+  selected backend matches the tag; other tags are silently ignored — that
+  is the documented semantics, not a warning.
+- The emitter strips the block's common leading indentation. There are no
+  `@`-directives of any kind (the v1 raw preprocessor and its `P`-codes are
+  gone); formatter pragmas are ordinary backend comments — write them
+  literally.
+
+## 12. Messages
+
+```
+message "configuring ${project.name} ${project.version}"
+```
+
+Evaluated and printed by the transpiler (stderr) at transpile time. Never
+emitted to the backend.
+
+## 13. Diagnostics
+
+Every diagnostic carries a stable code, a primary span, optional secondary
+spans, notes, help, and fix-its. Code prefixes:
+
+| Prefix | Origin |
+|---|---|
+| `L` | Lexer |
+| `E` | Parser |
+| `S` | Semantic analysis |
+| `C` | Configure step (evaluation and probing) |
+| `G` | Graph validation |
+| `B` | Backend validation |
+
+Notable: `S002` (unresolved identifier / interpolation) is always an
+Error — there is no backend-variable passthrough. Retired: `S008`–`S010`
+(namespaces), all `P` codes (raw directives), `G007`.
+
+New codes: `S012` option type mismatch, `S013` invalid choice default,
+`S014` invalid `+` operands, `S015` comparison type mismatch, `S016` unknown
+attribute, `S017` unknown check kind, `S018` sources on an interface target,
+`S019` invalid expression type, `S021` project file structure, `C001`
+toolchain unavailable, `C002` unknown option override, `C003` option
+override type mismatch, `C004` value used before declaration, `G008` fetch
+failed, `G009` dependency version mismatch, `G010` subdir not found, `G011`
+subdir cycle, `B005` dependency unavailable.
+
+The control flags (`--suppress CODE`, `--Werror`, `--no-warnings`,
+`--no-notes`) and `melon explain CODE` are unchanged.
+
+## 14. CLI Reference
+
+```
+melon backend <file> [--name cmake|ninja] [-o output]
+                 [-Dname=value]... [--compiler <id-or-path>]
+                 [--host-os <os>] [--host-arch <arch>]
+melon graph <file> [-D...] [--compiler ...] [--host-os ...] [--host-arch ...]
+```
+
+`-D` overrides a declared option (type-checked). `--compiler` selects the
+toolchain used for feature checks and `compiler.*` facts (default: `$CXX`,
+then `c++`). `--host-os` / `--host-arch` override host detection for cross
+builds. The inspection subcommands (`lex`, `parse`, `ast`, `ast-json`,
+`sema`, `graph`, `explain`) are unchanged.
+
+## 15. What Melon Is Not
+
+- **Not Turing-complete.** No loops, no functions, no mutation; expressions
+  are constant-folded at transpile time.
+- **Not a package manager.** `dependency { fetch }` is declarative source
+  acquisition; resolution and versioning policy belong to `tibs`.
+- **Not a CMake replacement.** Anything Melon does not model belongs in a
+  tagged `raw` block. The escape hatch is a design feature.

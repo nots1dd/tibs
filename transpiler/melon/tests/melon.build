@@ -1,0 +1,13 @@
+executable "melon_tests" {
+    sources ["**/*.cc"]
+
+    deps [
+        melon_core,
+        melon_sanitizers,
+        catch2,
+    ]
+}
+
+test "melon_tests" {
+    run melon_tests
+}

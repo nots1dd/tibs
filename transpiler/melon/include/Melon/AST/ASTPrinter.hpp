@@ -31,9 +31,17 @@ public:
 
   void visit_conditional(ConditionalNode& node) override;
 
-  void visit_include(IncludeNode& node) override;
+  void visit_dependency(DependencyNode& node) override;
 
-  void visit_fetch_content(FetchContentNode& node) override;
+  void visit_generate(GenerateNode& node) override;
+
+  void visit_test(TestNode& node) override;
+
+  void visit_subdir(SubdirNode& node) override;
+
+  void visit_install_headers(InstallHeadersNode& node) override;
+
+  void visit_install_data(InstallDataNode& node) override;
 
   void visit_literal(LiteralNode& node) override;
 
@@ -41,17 +49,15 @@ public:
 
   void visit_identifier(IdentifierNode& node) override;
 
-  void visit_qualified_identifier(QualifiedIdentifierNode& node) override;
+  void visit_attribute(AttributeNode& node) override;
 
-  void visit_namespace(NamespaceNode& node) override;
+  void visit_check(CheckNode& node) override;
 
   void visit_unary_op(UnaryOpNode& node) override;
 
   void visit_binary_op(BinaryOpNode& node) override;
 
   void visit_interpolated_string(InterpolatedStringNode& node) override;
-
-  void visit_package(PackageNode& node) override;
 
   static auto to_string(const TranslationUnit& unit) -> std::string;
 

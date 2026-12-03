@@ -11,18 +11,21 @@ struct OptionNode;
 struct VariableNode;
 struct MessageNode;
 struct ConditionalNode;
-struct IncludeNode;
-struct FetchContentNode;
+struct DependencyNode;
+struct GenerateNode;
+struct TestNode;
+struct SubdirNode;
+struct InstallHeadersNode;
+struct InstallDataNode;
 
 struct LiteralNode;
 struct ArrayNode;
 struct IdentifierNode;
-struct QualifiedIdentifierNode;
-struct NamespaceNode;
+struct AttributeNode;
+struct CheckNode;
 struct UnaryOpNode;
 struct BinaryOpNode;
 struct InterpolatedStringNode;
-struct PackageNode;
 
 class ASTVisitor
 {
@@ -45,9 +48,17 @@ public:
 
   virtual auto visit_conditional(ConditionalNode&) -> void {}
 
-  virtual auto visit_include(IncludeNode&) -> void {}
+  virtual auto visit_dependency(DependencyNode&) -> void {}
 
-  virtual auto visit_fetch_content(FetchContentNode&) -> void {}
+  virtual auto visit_generate(GenerateNode&) -> void {}
+
+  virtual auto visit_test(TestNode&) -> void {}
+
+  virtual auto visit_subdir(SubdirNode&) -> void {}
+
+  virtual auto visit_install_headers(InstallHeadersNode&) -> void {}
+
+  virtual auto visit_install_data(InstallDataNode&) -> void {}
 
   virtual auto visit_literal(LiteralNode&) -> void {}
 
@@ -55,17 +66,15 @@ public:
 
   virtual auto visit_identifier(IdentifierNode&) -> void {}
 
-  virtual auto visit_qualified_identifier(QualifiedIdentifierNode&) -> void {}
+  virtual auto visit_attribute(AttributeNode&) -> void {}
 
-  virtual auto visit_namespace(NamespaceNode&) -> void {}
+  virtual auto visit_check(CheckNode&) -> void {}
 
   virtual auto visit_unary_op(UnaryOpNode&) -> void {}
 
   virtual auto visit_binary_op(BinaryOpNode&) -> void {}
 
   virtual auto visit_interpolated_string(InterpolatedStringNode&) -> void {}
-
-  virtual auto visit_package(PackageNode&) -> void {}
 };
 
 } // namespace Melon

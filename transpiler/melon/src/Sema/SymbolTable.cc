@@ -12,11 +12,6 @@ auto SymbolTable::lookup_local(InternedString name) -> Symbol*
   return m_global_scope.lookup_local(name);
 }
 
-auto SymbolTable::lookup_qualified(const std::vector<InternedString>& parts) -> Symbol*
-{
-  return m_global_scope.lookup_qualified(parts);
-}
-
 auto SymbolTable::global_scope() -> Scope& { return m_global_scope; }
 
 } // namespace Melon

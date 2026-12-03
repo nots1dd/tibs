@@ -1,6 +1,5 @@
 #include <Melon/AST/IdentifierNode.hpp>
 #include <Melon/AST/LiteralNode.hpp>
-#include <Melon/AST/QualifiedIdentifierNode.hpp>
 #include <Melon/Diagnostics/DiagnosticBuilder.hpp>
 #include <Melon/Sema/ArrayValidator.hpp>
 #include <Melon/Sema/TypeResolver.hpp>
@@ -22,10 +21,6 @@ auto ArrayValidator::validate(PropertyNode& property, ArrayNode& array,
                               const PropertySchema& schema, std::vector<Diagnostic>& diagnostics)
   -> void
 {
-  //
-  // nested arrays unsupported
-  //
-
   for (auto* element : array.elements)
   {
     auto resolved = TypeResolver::resolve(element);
@@ -37,11 +32,28 @@ auto ArrayValidator::validate(PropertyNode& property, ArrayNode& array,
     element->resolved_type = resolved;
 
     //
-    // nested array rejection
+    // nested array rejection — except string-valued arrays (a variable
+    // holding a list, a generate block's outputs), which splice into string
+    // arrays at evaluation time.
     //
 
     if (resolved.kind == SemanticType::Array)
     {
+      //
+      // string-valued arrays splice into string arrays at evaluation time —
+      // but only through indirection (a variable, a generate block's
+      // outputs). A literal [ ... ] element is true nesting and rejected.
+      //
+
+      const bool spliceable = schema.type == SemanticType::String &&
+                              resolved.element_type == SemanticType::String &&
+                              dynamic_cast<ArrayNode*>(element) == nullptr;
+
+      if (spliceable)
+      {
+        continue;
+      }
+
       diagnostics.push_back(
         DiagnosticBuilder(DiagnosticSeverity::Error, DiagnosticCode::NestedArrayNotAllowed)
           .primary(element->span, "nested arrays are not supported")
@@ -60,43 +72,6 @@ auto ArrayValidator::validate(PropertyNode& property, ArrayNode& array,
       emit_invalid_element(diagnostics, element, schema.type);
 
       continue;
-    }
-
-    //
-    // identifier semantic validation
-    //
-
-    if (schema.requires_symbol_kind)
-    {
-      SymbolKind kind = SymbolKind::Project;
-      bool has_symbol = false;
-
-      auto* identifier = dynamic_cast<IdentifierNode*>(element);
-
-      if (identifier)
-      {
-        has_symbol = identifier->resolved_declaration != nullptr;
-        kind       = identifier->resolved_kind;
-      }
-      else if (auto* qualified = dynamic_cast<QualifiedIdentifierNode*>(element))
-      {
-        has_symbol = qualified->resolved_declaration != nullptr;
-        kind       = qualified->resolved_kind;
-      }
-
-      if (!has_symbol)
-      {
-        continue;
-      }
-
-      if (kind != schema.symbol_kind)
-      {
-        diagnostics.push_back(
-          DiagnosticBuilder(DiagnosticSeverity::Error, DiagnosticCode::InvalidIdentifierReference)
-            .primary(element->span, "identifier resolves to incompatible symbol kind")
-            .help("expected target identifier")
-            .build());
-      }
     }
   }
 }

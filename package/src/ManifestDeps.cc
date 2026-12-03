@@ -70,9 +70,17 @@ auto parse_dependency(const std::string& name, const toml::node& node) -> Depend
 
   if (!git.empty())
   {
+    const std::string tag    = str("tag");
+    const std::string branch = str("branch");
+
+    if (!tag.empty() && !branch.empty())
+    {
+      throw TibsError("dependency '" + name + "': 'tag' and 'branch' are mutually exclusive");
+    }
+
     spec.kind    = SourceKind::Git;
     spec.git_url = git;
-    spec.git_tag = str("tag").empty() ? str("branch") : str("tag");
+    spec.git_tag = tag.empty() ? branch : tag;
     spec.git_rev = str("rev");
   }
   else if (!path.empty())

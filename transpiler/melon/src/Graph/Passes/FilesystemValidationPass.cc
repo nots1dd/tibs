@@ -73,6 +73,16 @@ auto FilesystemValidationPass::run(BuildGraph& graph)
       }
 
       //
+      // generated sources are produced by a generate block at build time;
+      // they cannot exist yet by definition.
+      //
+
+      if (source.generated)
+      {
+        continue;
+      }
+
+      //
       // missing source file
       //
 
@@ -107,6 +117,33 @@ auto FilesystemValidationPass::run(BuildGraph& graph)
           DiagnosticBuilder(DiagnosticSeverity::Error, DiagnosticCode::InvalidIncludeDirectory)
             .primary(include.span, "include directory '" + normalized_str + "' does not exist")
             .help("create the directory or remove it from include_dirs")
+            .build());
+      }
+    }
+  }
+
+  //
+  // install files must exist at transpile time.
+  //
+
+  for (const auto& install : graph.installs)
+  {
+    for (const auto& file : install.files)
+    {
+      auto path = fs::path(file);
+
+      if (path.is_relative() && !install.root_dir.empty())
+      {
+        path = install.root_dir / path;
+      }
+
+      if (!fs::exists(path))
+      {
+        m_diagnostics.push_back(
+
+          DiagnosticBuilder(DiagnosticSeverity::Error, DiagnosticCode::MissingSourceFile)
+            .primary(install.span, "install file '" + file + "' does not exist")
+            .help("create the file or remove it from the install list")
             .build());
       }
     }

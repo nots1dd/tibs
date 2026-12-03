@@ -11,7 +11,9 @@ namespace Melon
 // Lxxx -> lexer
 // Exxx -> parser
 // Sxxx -> semantic
-// Txxx -> type system
+// Cxxx -> configure step (evaluation and probing)
+// Gxxx -> graph
+// Bxxx -> backend
 //
 
 enum class DiagnosticCode
@@ -223,44 +225,79 @@ enum class DiagnosticCode
   //
   // E020
   //
-  // `include` statement was missing its
-  // path expression.
+  // `raw` block was missing its mandatory
+  // backend tag.
   //
   // Example:
   //
-  //   include
+  //   raw { ... }        // v2 requires `raw cmake { ... }`
   //
-  // Usually caused by:
-  // - missing path string after the keyword
-  // - misuse of `include` as an identifier
-  //
-  ExpectedIncludePath,
+  ExpectedBackendTag,
 
   //
   // E021
   //
-  // `fetch_content` declaration was missing
-  // its package name identifier.
+  // `dependency` declaration was missing
+  // its quoted package name.
   //
   // Example:
   //
-  //   fetch_content {
-  //     url "..."
-  //   }
+  //   dependency { ... }
   //
-  ExpectedFetchContentName,
+  ExpectedDependencyName,
 
   //
   // E022
   //
-  // `package` statement was missing its quoted
-  // name string.
+  // An unknown key appeared inside a
+  // dependency, fetch, generate, or test body.
+  //
+  UnknownBlockKey,
+
+  //
+  // E023
+  //
+  // `option` declaration was missing its type
+  // annotation or used an unknown type.
   //
   // Example:
   //
-  //   package
+  //   option x = true    // v2 requires `option x : bool = true`
   //
-  ExpectedPackageName,
+  ExpectedOptionType,
+
+  //
+  // E024
+  //
+  // A position that requires a literal value
+  // (dependency / test bodies) got a
+  // non-literal expression.
+  //
+  ExpectedLiteral,
+
+  //
+  // E025
+  //
+  // `test` declaration was missing its
+  // quoted name string.
+  //
+  ExpectedTestName,
+
+  //
+  // E026
+  //
+  // `subdir` statement was missing its
+  // quoted directory path.
+  //
+  ExpectedSubdirPath,
+
+  //
+  // E027
+  //
+  // `install_data` was missing its required
+  // `dir` argument.
+  //
+  ExpectedInstallDir,
 
   //
   // semantic
@@ -371,35 +408,93 @@ enum class DiagnosticCode
   NestedArrayNotAllowed,
 
   //
-  // S008
-  //
-  // Qualified identifier could not
-  // be resolved.
-  //
-  UnresolvedQualifiedIdentifier,
-
-  //
-  // S009
-  //
-  // Namespace does not exist.
-  //
-  UnknownNamespace,
-
-  //
-  // S010
-  //
-  // Symbol exists but is not
-  // namespace-qualified.
-  //
-  InvalidQualifiedLookup,
-
-  //
   // S011
   //
   // Duplicate symbol declaration
   // within same scope.
   //
   DuplicateSymbolInScope,
+
+  //
+  // S012
+  //
+  // An option's default value does not match
+  // its declared type.
+  //
+  // Example:
+  //
+  //   option x : bool = "yes"
+  //
+  OptionTypeMismatch,
+
+  //
+  // S013
+  //
+  // A choice option's default is not one of
+  // the declared choices.
+  //
+  InvalidChoiceDefault,
+
+  //
+  // S014
+  //
+  // `+` was applied to operands that are not
+  // two arrays of the same element type or
+  // two strings.
+  //
+  InvalidConcatOperands,
+
+  //
+  // S015
+  //
+  // A comparison operator was applied to
+  // operands of incompatible types.
+  //
+  ComparisonTypeMismatch,
+
+  //
+  // S016
+  //
+  // A dotted attribute read does not name a
+  // known attribute (host.*, compiler.*,
+  // project.*, <dep>.found, <gen>.outputs).
+  //
+  UnknownAttribute,
+
+  //
+  // S017
+  //
+  // `check` used an unknown check kind.
+  // Valid kinds: has_header, has_function,
+  // has_flag.
+  //
+  UnknownCheckKind,
+
+  //
+  // S018
+  //
+  // An interface target declared sources,
+  // which it cannot compile.
+  //
+  InterfaceTargetSources,
+
+  //
+  // S019
+  //
+  // Configure-time expression has an operand
+  // of the wrong type (e.g. a non-string check
+  // argument).
+  //
+  InvalidExpressionType,
+
+  //
+  // S021
+  //
+  // A root .melon file must contain exactly one
+  // project block; a subdir child file must not
+  // contain one.
+  //
+  ProjectFileStructure,
 
   //
   // graph
@@ -467,6 +562,38 @@ enum class DiagnosticCode
   NoGlobMatch,
 
   //
+  // G008
+  //
+  // Fetching a dependency's sources failed
+  // (network, git, or hash error).
+  //
+  FetchFailed,
+
+  //
+  // G009
+  //
+  // A required dependency was found but its
+  // version does not satisfy the declared
+  // constraint.
+  //
+  DependencyVersionMismatch,
+
+  //
+  // G010
+  //
+  // A subdir directory or its melon.build
+  // file does not exist.
+  //
+  SubdirNotFound,
+
+  //
+  // G011
+  //
+  // Subdir declarations form a cycle.
+  //
+  SubdirCycle,
+
+  //
   // backend
   //
 
@@ -508,45 +635,51 @@ enum class DiagnosticCode
   InvalidBackendTargetName,
 
   //
-  // preprocessor (raw-block directives)
+  // B005
+  //
+  // A required dependency was not found at
+  // transpile time and the selected backend
+  // needs concrete flags for it.
+  //
+  DependencyUnavailable,
+
+  //
+  // configure step (evaluation and probing)
   //
 
   //
-  // P001
+  // C001
   //
-  // Encountered an unknown @ directive
-  // inside a raw block.
+  // No usable compiler was found for the
+  // project's languages, so `check` probes
+  // evaluate to false.
   //
-  // Example:
-  //
-  //   raw {
-  //     @NOPE
-  //     ...
-  //   }
-  //
-  UnknownRawDirective,
+  ToolchainUnavailable,
 
   //
-  // P002
+  // C002
   //
-  // Raw-block directive argument was
-  // missing or malformed.
+  // A -D override named an option that the
+  // project does not declare.
   //
-  // Example:
-  //
-  //   raw { @WS:abc\n... }
-  //   raw { @FORMAT:maybe\n... }
-  //
-  InvalidRawDirectiveArgument,
+  UnknownOptionOverride,
 
   //
-  // P003
+  // C003
   //
-  // Raw-block directive had no effect
-  // (e.g. @WS:N with no following code line,
-  // or superseded by a subsequent directive).
+  // A -D override value does not match the
+  // option's declared type.
   //
-  UnusedRawDirective,
+  OptionOverrideTypeMismatch,
+
+  //
+  // C004
+  //
+  // A name was used before its declaration was
+  // evaluated; `let` and `option` are
+  // order-dependent.
+  //
+  ValueNotYetDeclared,
 };
 
 //

@@ -174,6 +174,19 @@ auto CLIApplication::run(int argc, char** argv) -> int
 
   std::string backend_output;
 
+  //
+  // configure-step overrides for graph/backend: -Dname=value plus toolchain
+  // and host overrides.
+  //
+
+  std::vector<std::string> defines;
+
+  std::string compiler;
+
+  std::string host_os;
+
+  std::string host_arch;
+
   for (std::size_t i = 0; i < table.size(); ++i)
   {
     auto* sub = app.add_subcommand(table[i].name, table[i].description);
@@ -209,6 +222,23 @@ auto CLIApplication::run(int argc, char** argv) -> int
 
       sub->add_option("-o,--output", backend_output,
                       "Write the generated build file to this path instead of stdout");
+    }
+
+    if (name == "backend" || name == "graph")
+    {
+      sub->add_option("-D", defines,
+                      "Override an option: -Dname=value. Repeatable; type-checked against the "
+                      "option's declaration.");
+
+      sub->add_option("--compiler", compiler,
+                      "Compiler id or path used for feature checks and compiler.* facts "
+                      "(default: $CXX, then c++)");
+
+      sub->add_option("--host-os", host_os,
+                      "Override host.os (linux, macos, windows) for cross builds");
+
+      sub->add_option("--host-arch", host_arch,
+                      "Override host.arch (x86_64, arm64, ...) for cross builds");
     }
 
     apps[i] = sub;
@@ -259,6 +289,42 @@ auto CLIApplication::run(int argc, char** argv) -> int
 
   int exit_code = 0;
 
+  //
+  // parse -D overrides into (name, value) pairs; a missing '=' is a CLI
+  // usage error.
+  //
+
+  ConfigureSettings configure;
+
+  for (const auto& define : defines)
+  {
+    const auto equal = define.find('=');
+
+    if (equal == std::string::npos || equal == 0)
+    {
+      std::cerr << "melon: invalid -D override '" << define << "' (expected -Dname=value)\n";
+
+      return 2;
+    }
+
+    configure.option_overrides.emplace_back(define.substr(0, equal), define.substr(equal + 1));
+  }
+
+  if (!compiler.empty())
+  {
+    configure.compiler = compiler;
+  }
+
+  if (!host_os.empty())
+  {
+    configure.host_os = host_os;
+  }
+
+  if (!host_arch.empty())
+  {
+    configure.host_arch = host_arch;
+  }
+
   for (std::size_t i = 0; i < table.size(); ++i)
   {
     if (!*apps[i])
@@ -274,6 +340,7 @@ auto CLIApplication::run(int argc, char** argv) -> int
       .diagnostic_filter = filter,
       .backend_name      = backend_name,
       .output_path       = backend_output,
+      .configure         = configure,
       .profile           = profile,
       .explain_code      = name == "explain" ? positionals[i] : std::string{},
     };

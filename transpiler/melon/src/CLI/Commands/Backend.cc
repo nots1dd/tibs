@@ -80,7 +80,16 @@ auto run_backend_command(const CLIContext& context)
     }
   }
 
-  result = FrontendPipeline::backend(std::move(result), context.backend_name);
+  result = FrontendPipeline::backend(std::move(result), context.backend_name, context.configure);
+
+  //
+  // transpile-time messages print after a successful configure
+  //
+
+  for (const auto& message : result.build_graph.messages)
+  {
+    std::cerr << "message: " << message << '\n';
+  }
 
   {
     const auto summary =

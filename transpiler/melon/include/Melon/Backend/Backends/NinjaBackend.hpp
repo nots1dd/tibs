@@ -13,36 +13,25 @@ namespace Melon
 //
 // Ninja build-file emitter.
 //
-// Important scope note: Ninja is a build *executor*, not a generator. It
-// consumes a pre-baked file with exact commands, inputs, and outputs. Melon's
-// language surface (option, let, message, if/else, raw, fetch_content,
-// package, include, string interpolation) is largely CMake-shaped and has no
-// direct Ninja equivalent. The NinjaBackend therefore accepts a strict
-// subset of Melon and emits `# skipped:` comments for everything outside it.
+// Ninja is a build *executor*: it consumes a pre-baked file with exact
+// commands, inputs, and outputs. In v2 that matches Melon's model exactly —
+// the configure step already resolved every option, condition, probe, and
+// fetch, so the graph this backend sees is concrete. There is no "skipped"
+// surface beyond raw blocks tagged for other backends (silently ignored) and
+// fetched dependencies that ship no melon.build (flagged by
+// NinjaValidationPass).
 //
-// What is supported:
-//   * executable / static_library / shared_library targets
-//   * sources, include_dirs, defines, compile_options, link, depends
-//   * visibility propagation (PUBLIC and INTERFACE contributions from deps
-//     flow into consumers; PRIVATE stays with the declaring target)
-//   * cpp_standard / c_standard / fortran_standard → -std=... flags
-//   * aliases (emitted as Ninja phony rules)
-//
-// What is skipped (with a comment so the user can see what was dropped):
-//   * project-scope option / let / message / if / raw / include /
-//     fetch_content / package directives
-//   * per-target native_blocks (raw CMake)
-//   * per-target directives (TargetProperty inside conditionals)
-//   * interface library targets become a `build <name>: phony` with no inputs
-//
-// The output uses `$builddir` (defaulting to `build/`) so the user can
-// override on the ninja command line.
+// Supported: all target kinds (interface → phony), sources, include_dirs,
+// defines, compile_options, link_options, deps (targets, external
+// dependencies via pkg-config flags, raw system libraries), pic, standards,
+// output_name, aliases, generate rules, tests, install rules, raw ninja
+// blocks.
 //
 
 class NinjaBackend final : public Backend
 {
 public:
-  using Backend::Backend;
+
 
   auto emit(std::ostream& stream, const BackendGraph& graph) -> void override;
 
@@ -58,18 +47,33 @@ private:
 
   //
   // resolve the effective compile/link entries for `target` after walking the
-  // dependency graph. The transitive walk inspects each dep's PUBLIC and
-  // INTERFACE entries (the entries a CMake consumer would inherit through
-  // target_link_libraries).
+  // dependency graph. The walk inspects each dep's PUBLIC and INTERFACE
+  // entries (the entries a CMake consumer would inherit through
+  // target_link_libraries). Multi-hop transitive chasing is a known
+  // limitation.
   //
   [[nodiscard]]
-  auto compute_effective(const BackendTarget& target) const -> EffectiveFlags;
+  auto compute_effective(const BackendTarget& target, const BackendGraph& graph) const
+    -> EffectiveFlags;
 
   auto emit_rules(std::ostream& stream) const -> void;
 
-  auto emit_target(std::ostream& stream, const BackendTarget& target) const -> void;
+  auto emit_generates(std::ostream& stream, const BackendGraph& graph) const -> void;
 
-  auto emit_skipped_directives(std::ostream& stream, const BackendGraph& graph) -> void;
+  auto emit_target(std::ostream& stream, const BackendTarget& target, const BackendGraph& graph)
+    const -> void;
+
+  auto emit_tests(std::ostream& stream, const BackendGraph& graph) const -> void;
+
+  auto emit_install(std::ostream& stream, const BackendGraph& graph) const -> void;
+
+  //
+  // build-statement path for a source: generated sources live under
+  // $builddir, real sources render absolute.
+  //
+
+  [[nodiscard]]
+  auto source_path(const BackendSourceFile& source) const -> std::string;
 
   [[nodiscard]]
   auto target_output(const BackendTarget& target) const -> std::string;

@@ -30,7 +30,7 @@ are linked from `build.melon` via `link [ "fmt::fmt" ]`.
 | Command | Action |
 |---------|--------|
 | `tibs new <name>` | scaffold a new project dir (manifest, `build.melon`, `src/main.cpp`, `.gitignore`, `git init`) |
-| `tibs init` | scaffold in the current directory |
+| `tibs init` | scaffold in the current directory (existing files such as `src/main.cpp` and `.gitignore` are kept, never overwritten) |
 | `tibs build [--release]` | resolve deps → transpile `build.melon` → configure → compile |
 | `tibs run [--release] [args…]` | build, then run the project's executable |
 | `tibs test [--release]` | build, then run `ctest` |

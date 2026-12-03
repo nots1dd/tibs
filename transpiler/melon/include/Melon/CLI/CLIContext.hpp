@@ -4,6 +4,7 @@
 
 #include <Melon/Diagnostics/DiagnosticFilter.hpp>
 #include <Melon/Diagnostics/DiagnosticRenderOptions.hpp>
+#include <Melon/Eval/ConfigContext.hpp>
 
 namespace Melon
 {
@@ -33,6 +34,13 @@ struct CLIContext
     // is written to this path instead of stdout.
     //
     std::string output_path;
+
+    //
+    // configure-step settings: -D option overrides plus --compiler /
+    // --host-os / --host-arch overrides. Wired on the backend and graph
+    // subcommands.
+    //
+    ConfigureSettings configure;
 
     //
     // when true, the CLI prints a pipeline profile (per-stage wall time +

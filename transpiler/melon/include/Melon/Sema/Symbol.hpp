@@ -6,16 +6,13 @@
 namespace Melon
 {
 
-// forward decl of Melon/Sema/Scope.hpp
-class Scope;
-
 enum class SymbolKind
 {
   Project,
-  Namespace,
   Target,
-  Property,
-  Variable
+  Variable,
+  Dependency,
+  Generate
 };
 
 struct Symbol
@@ -23,8 +20,6 @@ struct Symbol
   SymbolKind kind;
 
   InternedString name;
-
-  Scope* nested_scope = nullptr;
 
   ASTNode* declaration = nullptr;
 };

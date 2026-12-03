@@ -14,7 +14,7 @@ TEST_CASE("unresolved identifiers emit diagnostics")
       project "app" {
 
         executable "hello" {
-          depends foo
+          deps foo
         }
 
       }
@@ -55,7 +55,7 @@ TEST_CASE("unresolved identifier close to a sibling is suggested via string dist
         static_library "core" {}
 
         executable "hello" {
-          depends [
+          deps [
             coree
           ]
         }

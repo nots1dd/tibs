@@ -23,6 +23,12 @@ enum class BinaryOperator
   NotEqual,
   LogicalAnd,
   LogicalOr,
+
+  //
+  // `a + b` — transpile-time concatenation of two arrays (same element type)
+  // or two strings. Evaluated by the configure step; never reaches a backend.
+  //
+  Concat,
 };
 
 struct BinaryOpNode final : ExpressionNode

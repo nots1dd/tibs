@@ -8,7 +8,7 @@
 
 #include <Melon/AST/PropertyNode.hpp>
 #include <Melon/AST/TargetNode.hpp>
-#include <Melon/Graph/BuildDirective.hpp>
+#include <Melon/Graph/RawBlock.hpp>
 #include <Melon/Lexer/SourceSpan.hpp>
 
 namespace Melon
@@ -19,6 +19,13 @@ struct BackendTarget;
 struct BackendSourceFile
 {
   std::filesystem::path path;
+
+  //
+  // produced by a generate rule: the path is build-dir-relative and the file
+  // does not exist at transpile time.
+  //
+
+  bool generated = false;
 
   SourceSpan span;
 };
@@ -68,6 +75,19 @@ struct BackendDependency
   SourceSpan span;
 };
 
+//
+// reference to an entry in BackendGraph.dependencies by index.
+//
+
+struct BackendExternalDependency
+{
+  size_t index = 0;
+
+  Visibility visibility = Visibility::Private;
+
+  SourceSpan span;
+};
+
 struct BackendTarget
 {
   size_t id = 0;
@@ -80,6 +100,8 @@ struct BackendTarget
 
   std::filesystem::path output;
 
+  std::filesystem::path root_dir;
+
   std::vector<BackendSourceFile> sources;
 
   std::vector<BackendIncludeDirectory> include_dirs;
@@ -88,9 +110,20 @@ struct BackendTarget
 
   std::vector<BackendCompileOption> compile_options;
 
+  std::vector<BackendLinkLibrary> link_options;
+
   std::vector<BackendLinkLibrary> link_libraries;
 
   std::vector<BackendDependency> dependencies;
+
+  std::vector<BackendExternalDependency> external_dependencies;
+
+  //
+  // indices into BackendGraph.generates: the rules whose outputs feed this
+  // target's sources.
+  //
+
+  std::vector<size_t> generate_edges;
 
   std::vector<std::string> aliases;
 
@@ -100,9 +133,13 @@ struct BackendTarget
 
   std::optional<std::int64_t> fortran_standard;
 
-  std::vector<std::string> native_blocks;
+  std::optional<bool> pic;
 
-  std::vector<BuildDirective> directives;
+  std::optional<std::string> output_name;
+
+  bool install = false;
+
+  std::vector<RawBlock> native_blocks;
 };
 
 } // namespace Melon

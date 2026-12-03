@@ -1,7 +1,6 @@
 #pragma once
 
 #include <Melon/Backend/Backend.hpp>
-#include <Melon/Graph/BuildDirective.hpp>
 
 namespace Melon
 {
@@ -9,33 +8,44 @@ namespace Melon
 class CMakeBackend final : public Backend
 {
 public:
-  using Backend::Backend;
+
 
   auto emit(std::ostream& stream, const BackendGraph& graph) -> void override;
 
 private:
-  auto emit_target(std::ostream& stream, const BackendTarget& target) -> void;
+  auto emit_dependencies_decl(std::ostream& stream, const BackendGraph& graph) -> void;
 
-  auto emit_sources(std::ostream& stream, const BackendTarget& target) -> void;
+  auto emit_generates(std::ostream& stream, const BackendGraph& graph) -> void;
 
-  auto emit_include_dirs(std::ostream& stream, const BackendTarget& target) -> void;
+  auto emit_target(std::ostream& stream, const BackendTarget& target, const BackendGraph& graph)
+    -> void;
 
-  auto emit_defines(std::ostream& stream, const BackendTarget& target) -> void;
+  auto emit_sources(std::ostream& stream, const BackendTarget& target,
+                    const BackendGraph& graph) -> void;
 
   auto emit_dependencies(std::ostream& stream, const BackendTarget& target) -> void;
 
-  auto emit_compile_options(std::ostream& stream, const BackendTarget& target) -> void;
-
-  auto emit_link_libraries(std::ostream& stream, const BackendTarget& target) -> void;
+  auto emit_external_dependencies(std::ostream& stream, const BackendTarget& target,
+                                  const BackendGraph& graph) -> void;
 
   auto emit_aliases(std::ostream& stream, const BackendTarget& target) -> void;
 
-  auto emit_standards(std::ostream& stream, const BackendTarget& target) -> void;
+  auto emit_target_properties(std::ostream& stream, const BackendTarget& target) -> void;
 
   auto emit_native_blocks(std::ostream& stream, const BackendTarget& target) -> void;
 
-  auto emit_directives(std::ostream& stream, const std::vector<BuildDirective>& directives,
-                       size_t indent = 0) -> void;
+  auto emit_tests(std::ostream& stream, const BackendGraph& graph) -> void;
+
+  auto emit_install(std::ostream& stream, const BackendGraph& graph) -> void;
+
+  //
+  // render a source path for the emitted file: relative to the project root
+  // when under it, absolute otherwise. Generated sources render under the
+  // CMake binary dir.
+  //
+
+  auto render_path(const std::filesystem::path& path, const BackendGraph& graph,
+                   bool generated) const -> std::string;
 };
 
 } // namespace Melon

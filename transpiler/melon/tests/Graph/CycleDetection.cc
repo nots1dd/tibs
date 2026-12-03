@@ -8,15 +8,15 @@ TEST_CASE("cyclic dependencies emit diagnostic")
     project "test" {
 
       executable "app" {
-        depends [core]
+        deps [core]
       }
 
       executable "core" {
-        depends [utils]
+        deps [utils]
       }
 
       executable "utils" {
-        depends [app]
+        deps [app]
       }
     }
   )";

@@ -132,20 +132,45 @@ auto diagnostic_code_info(DiagnosticCode code) -> DiagnosticCodeInfo
               .title       = "expected opening bracket",
               .description = "missing opening '[' token"};
 
-    case DiagnosticCode::ExpectedIncludePath:
+    case DiagnosticCode::ExpectedBackendTag:
       return {.code        = "E020",
-              .title       = "expected include path",
-              .description = "include statement requires a path expression"};
+              .title       = "expected backend tag",
+              .description = "raw blocks require a backend tag, e.g. raw cmake { ... }"};
 
-    case DiagnosticCode::ExpectedFetchContentName:
+    case DiagnosticCode::ExpectedDependencyName:
       return {.code        = "E021",
-              .title       = "expected fetch_content name",
-              .description = "fetch_content declaration requires an identifier name"};
+              .title       = "expected dependency name",
+              .description = "dependency declaration requires a quoted package name"};
 
-    case DiagnosticCode::ExpectedPackageName:
+    case DiagnosticCode::UnknownBlockKey:
       return {.code        = "E022",
-              .title       = "expected package name",
-              .description = "package statement requires a quoted name string"};
+              .title       = "unknown block key",
+              .description = "key is not valid inside this declaration body"};
+
+    case DiagnosticCode::ExpectedOptionType:
+      return {.code        = "E023",
+              .title       = "expected option type",
+              .description = "option declarations require a type: bool, int, string, or choice [...]"};
+
+    case DiagnosticCode::ExpectedLiteral:
+      return {.code        = "E024",
+              .title       = "expected literal",
+              .description = "this position requires a literal value (string, number, or boolean)"};
+
+    case DiagnosticCode::ExpectedTestName:
+      return {.code        = "E025",
+              .title       = "expected test name",
+              .description = "test declaration requires a quoted name string"};
+
+    case DiagnosticCode::ExpectedSubdirPath:
+      return {.code        = "E026",
+              .title       = "expected subdir path",
+              .description = "subdir statement requires a quoted directory path"};
+
+    case DiagnosticCode::ExpectedInstallDir:
+      return {.code        = "E027",
+              .title       = "expected install dir",
+              .description = "install_data requires a destination: install_data [...] dir \"...\""};
 
       //
       // semantic
@@ -186,25 +211,57 @@ auto diagnostic_code_info(DiagnosticCode code) -> DiagnosticCodeInfo
               .title       = "nested arrays are not allowed",
               .description = "semantic arrays cannot contain nested arrays"};
 
-    case DiagnosticCode::UnresolvedQualifiedIdentifier:
-
-      return {.code        = "S008",
-              .title       = "unresolved qualified identifier",
-              .description = "qualified identifier could not be resolved"};
-
-    case DiagnosticCode::UnknownNamespace:
-      return {
-        .code = "S009", .title = "unknown namespace", .description = "namespace does not exist"};
-
-    case DiagnosticCode::InvalidQualifiedLookup:
-      return {.code        = "S010",
-              .title       = "invalid qualified lookup",
-              .description = "symbol cannot be used as namespace"};
-
     case DiagnosticCode::DuplicateSymbolInScope:
       return {.code        = "S011",
               .title       = "duplicate symbol in scope",
               .description = "symbol already exists in current scope"};
+
+    case DiagnosticCode::OptionTypeMismatch:
+      return {.code        = "S012",
+              .title       = "option type mismatch",
+              .description = "option default value does not match the declared option type"};
+
+    case DiagnosticCode::InvalidChoiceDefault:
+      return {.code        = "S013",
+              .title       = "invalid choice default",
+              .description = "choice option default must be one of the declared values"};
+
+    case DiagnosticCode::InvalidConcatOperands:
+      return {.code        = "S014",
+              .title       = "invalid '+' operands",
+              .description = "'+' requires two arrays of the same element type or two strings"};
+
+    case DiagnosticCode::ComparisonTypeMismatch:
+      return {.code        = "S015",
+              .title       = "comparison type mismatch",
+              .description = "comparison operands have incompatible types"};
+
+    case DiagnosticCode::UnknownAttribute:
+      return {.code        = "S016",
+              .title       = "unknown attribute",
+              .description = "not a known attribute (host.*, compiler.*, project.*, <dep>.found, "
+                             "<gen>.outputs)"};
+
+    case DiagnosticCode::UnknownCheckKind:
+      return {.code        = "S017",
+              .title       = "unknown check kind",
+              .description = "valid checks are has_header, has_function, has_flag"};
+
+    case DiagnosticCode::InterfaceTargetSources:
+      return {.code        = "S018",
+              .title       = "interface target cannot have sources",
+              .description = "interface targets carry usage requirements only; remove sources"};
+
+    case DiagnosticCode::InvalidExpressionType:
+      return {.code        = "S019",
+              .title       = "invalid expression type",
+              .description = "an operand has the wrong type for this configure-time expression"};
+
+    case DiagnosticCode::ProjectFileStructure:
+      return {.code        = "S021",
+              .title       = "invalid project file structure",
+              .description = "a root .melon file holds exactly one project block; a subdir child "
+                             "file holds none"};
 
       //
       // graph
@@ -240,6 +297,26 @@ auto diagnostic_code_info(DiagnosticCode code) -> DiagnosticCodeInfo
               .title       = "glob pattern matched no files",
               .description = "the source-list pattern matched no files on disk"};
 
+    case DiagnosticCode::FetchFailed:
+      return {.code        = "G008",
+              .title       = "fetch failed",
+              .description = "fetching a dependency's sources failed"};
+
+    case DiagnosticCode::DependencyVersionMismatch:
+      return {.code        = "G009",
+              .title       = "dependency version mismatch",
+              .description = "a required dependency does not satisfy the declared version constraint"};
+
+    case DiagnosticCode::SubdirNotFound:
+      return {.code        = "G010",
+              .title       = "subdir not found",
+              .description = "subdir directory or its melon.build file does not exist"};
+
+    case DiagnosticCode::SubdirCycle:
+      return {.code        = "G011",
+              .title       = "subdir cycle",
+              .description = "subdir declarations form a cycle"};
+
     case DiagnosticCode::UnsupportedBackendTarget:
       return {.code        = "B001",
               .title       = "unsupported backend target",
@@ -260,24 +337,37 @@ auto diagnostic_code_info(DiagnosticCode code) -> DiagnosticCodeInfo
               .title       = "invalid backend target name",
               .description = "target name violates backend naming rules"};
 
+    case DiagnosticCode::DependencyUnavailable:
+      return {.code        = "B005",
+              .title       = "dependency unavailable",
+              .description = "a required dependency was not found at transpile time and this "
+                             "backend needs concrete flags for it"};
+
       //
-      // preprocessor
+      // configure step
       //
 
-    case DiagnosticCode::UnknownRawDirective:
-      return {.code        = "P001",
-              .title       = "unknown raw-block directive",
-              .description = "directive name is not recognized by the preprocessor"};
+    case DiagnosticCode::ToolchainUnavailable:
+      return {.code        = "C001",
+              .title       = "toolchain unavailable",
+              .description = "no usable compiler was found for the project's languages; check "
+                             "probes evaluate to false"};
 
-    case DiagnosticCode::InvalidRawDirectiveArgument:
-      return {.code        = "P002",
-              .title       = "invalid raw-block directive argument",
-              .description = "directive argument is missing or malformed"};
+    case DiagnosticCode::UnknownOptionOverride:
+      return {.code        = "C002",
+              .title       = "unknown option override",
+              .description = "a -D override named an option the project does not declare"};
 
-    case DiagnosticCode::UnusedRawDirective:
-      return {.code        = "P003",
-              .title       = "raw-block directive had no effect",
-              .description = "directive was superseded or had no following code line"};
+    case DiagnosticCode::OptionOverrideTypeMismatch:
+      return {.code        = "C003",
+              .title       = "option override type mismatch",
+              .description = "a -D override value does not match the option's declared type"};
+
+    case DiagnosticCode::ValueNotYetDeclared:
+      return {.code        = "C004",
+              .title       = "value used before declaration",
+              .description = "options and variables are evaluated in order; this name is used "
+                             "before its declaration was reached"};
   }
 
   return {

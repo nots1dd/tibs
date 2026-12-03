@@ -28,7 +28,12 @@ auto GlobExpansionPass::run(BuildGraph& graph) -> void
     {
       const auto path_str = source.path.generic_string();
 
-      if (!is_glob_pattern(path_str))
+      //
+      // generated sources are concrete paths by construction and never
+      // globbed.
+      //
+
+      if (source.generated || !is_glob_pattern(path_str))
       {
         expanded.push_back(source);
 

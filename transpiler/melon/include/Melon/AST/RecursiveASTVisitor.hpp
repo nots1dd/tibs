@@ -3,18 +3,22 @@
 #include <Melon/AST/ASTVisitor.hpp>
 
 #include <Melon/AST/ArrayNode.hpp>
+#include <Melon/AST/AttributeNode.hpp>
 #include <Melon/AST/BinaryOpNode.hpp>
-#include <Melon/AST/BuildDirectiveNodes.hpp>
+#include <Melon/AST/DeclarationNodes.hpp>
+#include <Melon/AST/CheckNode.hpp>
+#include <Melon/AST/DependencyNode.hpp>
+#include <Melon/AST/GenerateNode.hpp>
 #include <Melon/AST/IdentifierNode.hpp>
+#include <Melon/AST/InstallNodes.hpp>
 #include <Melon/AST/InterpolatedStringNode.hpp>
 #include <Melon/AST/LiteralNode.hpp>
-#include <Melon/AST/NamespaceNode.hpp>
 #include <Melon/AST/NativeBlockNode.hpp>
-#include <Melon/AST/PackageNode.hpp>
 #include <Melon/AST/ProjectNode.hpp>
 #include <Melon/AST/PropertyNode.hpp>
-#include <Melon/AST/QualifiedIdentifierNode.hpp>
+#include <Melon/AST/SubdirNode.hpp>
 #include <Melon/AST/TargetNode.hpp>
+#include <Melon/AST/TestNode.hpp>
 #include <Melon/AST/UnaryOpNode.hpp>
 
 namespace Melon
@@ -41,27 +45,33 @@ public:
 
   auto visit_conditional(ConditionalNode& node) -> void override;
 
-  auto visit_include(IncludeNode& node) -> void override;
+  auto visit_dependency(DependencyNode&) -> void override {}
 
-  auto visit_fetch_content(FetchContentNode& node) -> void override;
+  auto visit_generate(GenerateNode& node) -> void override;
+
+  auto visit_test(TestNode& node) -> void override;
+
+  auto visit_subdir(SubdirNode&) -> void override {}
+
+  auto visit_install_headers(InstallHeadersNode& node) -> void override;
+
+  auto visit_install_data(InstallDataNode& node) -> void override;
 
   auto visit_array(ArrayNode& node) -> void override;
-
-  auto visit_namespace(NamespaceNode&) -> void override;
 
   auto visit_literal(LiteralNode&) -> void override {}
 
   auto visit_identifier(IdentifierNode&) -> void override {}
 
-  auto visit_qualified_identifier(QualifiedIdentifierNode&) -> void override {}
+  auto visit_attribute(AttributeNode&) -> void override {}
+
+  auto visit_check(CheckNode& node) -> void override;
 
   auto visit_unary_op(UnaryOpNode& node) -> void override;
 
   auto visit_binary_op(BinaryOpNode& node) -> void override;
 
   auto visit_interpolated_string(InterpolatedStringNode&) -> void override {}
-
-  auto visit_package(PackageNode&) -> void override {}
 };
 
 } // namespace Melon

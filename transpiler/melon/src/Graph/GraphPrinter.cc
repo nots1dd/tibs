@@ -113,7 +113,7 @@ auto GraphPrinter::print(std::ostream& stream, const BuildGraph& graph, bool uni
 
     if (!target->dependencies.empty())
     {
-      stream << prefix << branch << "depends\n";
+      stream << prefix << branch << "deps\n";
 
       for (size_t i = 0; i < target->dependencies.size(); ++i)
       {
@@ -122,6 +122,46 @@ auto GraphPrinter::print(std::ostream& stream, const BuildGraph& graph, bool uni
         stream << prefix << pipe << (last ? last_branch : branch)
 
                << target->dependencies[i].target->name.view()
+
+               << '\n';
+      }
+    }
+
+    //
+    // external dependencies
+    //
+
+    if (!target->external_dependencies.empty())
+    {
+      stream << prefix << branch << "external deps\n";
+
+      for (size_t i = 0; i < target->external_dependencies.size(); ++i)
+      {
+        const bool last = i + 1 == target->external_dependencies.size();
+
+        stream << prefix << pipe << (last ? last_branch : branch)
+
+               << target->external_dependencies[i].dependency->name
+
+               << '\n';
+      }
+    }
+
+    //
+    // raw system libraries
+    //
+
+    if (!target->link_libraries.empty())
+    {
+      stream << prefix << branch << "system libs\n";
+
+      for (size_t i = 0; i < target->link_libraries.size(); ++i)
+      {
+        const bool last = i + 1 == target->link_libraries.size();
+
+        stream << prefix << pipe << (last ? last_branch : branch)
+
+               << target->link_libraries[i].value
 
                << '\n';
       }

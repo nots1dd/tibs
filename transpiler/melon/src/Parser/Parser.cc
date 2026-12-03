@@ -1,13 +1,13 @@
+#include <algorithm>
+#include <cctype>
 #include <charconv>
 #include <cstdint>
 #include <system_error>
 
 #include <Melon/AST/IdentifierNode.hpp>
-#include <Melon/AST/QualifiedIdentifierNode.hpp>
 #include <Melon/Diagnostics/DiagnosticBuilder.hpp>
 #include <Melon/Parser/Parser.hpp>
 #include <Melon/Parser/ParserUtils.hpp>
-#include <Melon/Support/RawBlockPreprocessor.hpp>
 
 #define CHECK_FOR_PANIC() \
   if (m_panic_mode)       \
@@ -18,7 +18,10 @@
 namespace Melon
 {
 
-static auto is_expression_start(TokenType type) -> bool
+namespace
+{
+
+auto is_expression_start(TokenType type) -> bool
 {
   switch (type)
   {
@@ -27,6 +30,7 @@ static auto is_expression_start(TokenType type) -> bool
     case TokenType::Number:
     case TokenType::KeywordTrue:
     case TokenType::KeywordFalse:
+    case TokenType::KeywordCheck:
     case TokenType::LBracket:
       return true;
 
@@ -34,6 +38,117 @@ static auto is_expression_start(TokenType type) -> bool
       return false;
   }
 }
+
+//
+// strip the common leading indentation shared by all non-empty lines of a
+// raw block body. v2 has no @-directives; dedenting is the entire
+// preprocessing step, so `raw cmake { ... }` reads naturally at any nesting
+// depth in the source while emitting flush-left backend code.
+//
+
+auto dedent_block(const std::string& text) -> std::string
+{
+  std::vector<std::string> lines;
+
+  std::string current;
+
+  for (char c : text)
+  {
+    if (c == '\n')
+    {
+      lines.push_back(std::move(current));
+      current.clear();
+    }
+    else
+    {
+      current += c;
+    }
+  }
+
+  lines.push_back(std::move(current));
+
+  size_t min_indent = std::string::npos;
+
+  for (const auto& line : lines)
+  {
+    const auto first = line.find_first_not_of(" \t");
+
+    if (first == std::string::npos)
+    {
+      continue;
+    }
+
+    min_indent = std::min(min_indent, first);
+  }
+
+  if (min_indent == std::string::npos || min_indent == 0)
+  {
+    return text;
+  }
+
+  std::string result;
+
+  for (auto& line : lines)
+  {
+    if (line.find_first_not_of(" \t") == std::string::npos)
+    {
+      //
+      // whitespace-only lines emit empty
+      //
+
+      result += '\n';
+
+      continue;
+    }
+
+    result.append(line, min_indent, std::string::npos);
+
+    result += '\n';
+  }
+
+  //
+  // preserve the input's trailing-newline shape: the loop above appends '\n'
+  // after every line including the last (possibly empty) one, so drop the
+  // extra terminator when the source block did not end with a newline.
+  //
+
+  if (!text.empty() && text.back() != '\n' && !result.empty() && result.back() == '\n')
+  {
+    result.pop_back();
+  }
+
+  return result;
+}
+
+//
+// normalize a package name into a symbol identifier: lowercase, with any
+// non-identifier byte mapped to '_'. `dependency "Boost"` binds `boost`.
+//
+
+auto normalize_symbol_name(const std::string& package) -> std::string
+{
+  std::string name;
+
+  name.reserve(package.size());
+
+  for (char c : package)
+  {
+    const auto u = static_cast<unsigned char>(c);
+
+    if (std::isalnum(u) || c == '_')
+    {
+      name += static_cast<char>(std::tolower(u));
+    }
+    else
+    {
+      name += '_';
+    }
+  }
+
+  return name;
+}
+
+} // namespace
 
 Parser::Parser(ASTContext& context, std::vector<Token> tokens)
 
@@ -92,83 +207,9 @@ void Parser::emit(Diagnostic diagnostic)
 
 auto Parser::diagnostics() const -> const std::vector<Diagnostic>& { return m_diagnostics; }
 
-auto Parser::parse_namespace() -> NamespaceNode*
-{
-  CHECK_FOR_PANIC();
-
-  auto* node = m_context.make<NamespaceNode>();
-
-  //
-  // namespace keyword already matched
-  //
-
-  const auto& keyword = previous();
-
-  //
-  // namespace name
-  //
-
-  if (!check(TokenType::Identifier))
-  {
-    emit(DiagnosticBuilder(DiagnosticSeverity::Error, DiagnosticCode::ExpectedIdentifier)
-           .primary(peek().span, "expected namespace identifier here")
-           .secondary(keyword.span, "namespace declaration starts here")
-           .help("provide a namespace name")
-           .build());
-
-    synchronize();
-
-    return nullptr;
-  }
-
-  const auto& name = advance();
-
-  //
-  // opening brace
-  //
-
-  if (!match(TokenType::LBrace))
-  {
-    emit(DiagnosticBuilder(DiagnosticSeverity::Error, DiagnosticCode::ExpectedOpeningBrace)
-           .primary(peek().span, "expected '{' here")
-           .secondary(name.span, "namespace declared here")
-           .help("add '{' to begin namespace block")
-           .fixit({.begin = name.span.end, .end = name.span.end}, " {")
-           .build());
-
-    synchronize();
-
-    return nullptr;
-  }
-
-  //
-  // semantic data
-  //
-
-  node->name = m_context.intern(name.lexeme);
-
-  //
-  // nested statements
-  //
-
-  node->statements = parse_block();
-
-  //
-  // full span
-  //
-
-  node->span = {.begin = keyword.span.begin, .end = previous().span.end};
-
-  return node;
-}
-
 auto Parser::parse_identifier_expression() -> ExpressionNode*
 {
   CHECK_FOR_PANIC();
-
-  //
-  // first identifier
-  //
 
   if (!check(TokenType::Identifier))
   {
@@ -179,59 +220,47 @@ auto Parser::parse_identifier_expression() -> ExpressionNode*
     return nullptr;
   }
 
-  //
-  // consume first identifier
-  //
-
   const auto& first = advance();
 
   //
-  // simple identifier
+  // dotted attribute read: host.os, compiler.version, <dep>.found, ...
   //
 
-  if (!check(TokenType::ColonColon))
+  if (check(TokenType::Dot))
   {
-    auto* node = m_context.make<IdentifierNode>();
+    auto* node = m_context.make<AttributeNode>();
 
-    node->name = m_context.intern(first.lexeme);
+    node->parts.push_back(m_context.intern(first.lexeme));
 
-    node->span = first.span;
+    node->span.begin = first.span.begin;
+
+    while (match(TokenType::Dot))
+    {
+      if (!check(TokenType::Identifier))
+      {
+        emit(DiagnosticBuilder(DiagnosticSeverity::Error, DiagnosticCode::ExpectedIdentifier)
+               .primary(peek().span, "expected identifier after '.'")
+               .help("attributes are dotted reads like host.os or compiler.id")
+               .build());
+
+        return node;
+      }
+
+      const auto& segment = advance();
+
+      node->parts.push_back(m_context.intern(segment.lexeme));
+
+      node->span.end = segment.span.end;
+    }
 
     return node;
   }
 
-  //
-  // qualified identifier
-  //
+  auto* node = m_context.make<IdentifierNode>();
 
-  auto* node = m_context.make<QualifiedIdentifierNode>();
+  node->name = m_context.intern(first.lexeme);
 
-  node->parts.push_back(m_context.intern(first.lexeme));
-
-  node->span.begin = first.span.begin;
-
-  //
-  // parse path
-  //
-
-  while (match(TokenType::ColonColon))
-  {
-    if (!check(TokenType::Identifier))
-    {
-      emit(DiagnosticBuilder(DiagnosticSeverity::Error, DiagnosticCode::ExpectedIdentifier)
-             .primary(peek().span, "expected identifier after '::'")
-             .help("qualified identifiers require a valid symbol path")
-             .build());
-
-      return node;
-    }
-
-    const auto& segment = advance();
-
-    node->parts.push_back(m_context.intern(segment.lexeme));
-
-    node->span.end = segment.span.end;
-  }
+  node->span = first.span;
 
   return node;
 }
@@ -249,11 +278,6 @@ auto Parser::parse_statement() -> StatementNode*
       check(TokenType::KeywordSharedLibrary) || check(TokenType::KeywordInterface))
   {
     return parse_target();
-  }
-
-  if (match(TokenType::KeywordNamespace))
-  {
-    return parse_namespace();
   }
 
   if (check(TokenType::KeywordRaw))
@@ -281,19 +305,34 @@ auto Parser::parse_statement() -> StatementNode*
     return parse_conditional();
   }
 
-  if (check(TokenType::KeywordInclude))
+  if (check(TokenType::KeywordDependency))
   {
-    return parse_include();
+    return parse_dependency();
   }
 
-  if (check(TokenType::KeywordFetchContent))
+  if (check(TokenType::KeywordGenerate))
   {
-    return parse_fetch_content();
+    return parse_generate();
   }
 
-  if (check(TokenType::KeywordPackage))
+  if (check(TokenType::KeywordTest))
   {
-    return parse_package();
+    return parse_test();
+  }
+
+  if (check(TokenType::KeywordSubdir))
+  {
+    return parse_subdir();
+  }
+
+  if (check(TokenType::KeywordInstallHeaders))
+  {
+    return parse_install_headers();
+  }
+
+  if (check(TokenType::KeywordInstallData))
+  {
+    return parse_install_data();
   }
 
   if (check(TokenType::Identifier))
@@ -317,12 +356,21 @@ auto Parser::parse_native_block() -> NativeBlockNode*
 
   const auto& keyword = advance();
 
+  auto* node = m_context.make<NativeBlockNode>();
+
+  if (check(TokenType::Identifier))
+  {
+    const auto& tag = advance();
+
+    node->backend_tag = m_context.intern(tag.lexeme);
+  }
+
   if (!check(TokenType::RawBlock))
   {
     emit(DiagnosticBuilder(DiagnosticSeverity::Error, DiagnosticCode::ExpectedOpeningBrace)
            .primary(peek().span, "expected raw block here")
            .secondary(keyword.span, "raw statement starts here")
-           .help("write native build-system code inside 'raw { ... }'")
+           .help("write native build-system code inside 'raw <backend> { ... }'")
            .build());
 
     synchronize();
@@ -332,22 +380,16 @@ auto Parser::parse_native_block() -> NativeBlockNode*
 
   const auto& block = advance();
 
-  auto* node = m_context.make<NativeBlockNode>();
-
-  //
-  // run preprocessor directives (@WS:N, @FORMAT, @LINT).
-  // diagnostics bypass Parser::emit on purpose: they are local to the
-  // raw block and must not trip the parser into panic mode, which would
-  // suppress all subsequent unrelated errors.
-  //
-  auto preprocessed = preprocess_raw_block(block.lexeme, block.span.begin);
-
-  for (auto& diagnostic : preprocessed.diagnostics)
+  if (node->backend_tag.empty())
   {
-    m_diagnostics.push_back(std::move(diagnostic));
+    emit(DiagnosticBuilder(DiagnosticSeverity::Error, DiagnosticCode::ExpectedBackendTag)
+           .primary(keyword.span, "raw block is missing its backend tag")
+           .help("write 'raw cmake { ... }' or 'raw ninja { ... }'; untagged v1 raw blocks "
+                 "are not portable")
+           .build());
   }
 
-  node->code = std::move(preprocessed.processed);
+  node->code = dedent_block(block.lexeme);
 
   node->span = {.begin = keyword.span.begin, .end = block.span.end};
 
@@ -379,9 +421,83 @@ auto Parser::parse_option() -> OptionNode*
 
   node->name = m_context.intern(name.lexeme);
 
-  if (match(TokenType::Equal))
+  //
+  // mandatory type annotation: `option x : bool = true`
+  //
+
+  if (!match(TokenType::Colon))
   {
-    // optional readability separator
+    emit(DiagnosticBuilder(DiagnosticSeverity::Error, DiagnosticCode::ExpectedOptionType)
+           .primary(peek().span, "expected ': <type>' here")
+           .secondary(name.span, "option declared here")
+           .help("option declarations are typed: option " + name.lexeme +
+                 " : bool|int|string|choice [...] = <default>")
+           .build());
+
+    synchronize();
+
+    return nullptr;
+  }
+
+  if (!check(TokenType::Identifier))
+  {
+    emit(DiagnosticBuilder(DiagnosticSeverity::Error, DiagnosticCode::ExpectedOptionType)
+           .primary(peek().span, "expected option type here")
+           .help("valid types: bool, int, string, choice [ \"a\", \"b\" ]")
+           .build());
+
+    synchronize();
+
+    return nullptr;
+  }
+
+  const auto& type = advance();
+
+  if (type.lexeme == "bool")
+  {
+    node->option_type = OptionType::Bool;
+  }
+  else if (type.lexeme == "int")
+  {
+    node->option_type = OptionType::Int;
+  }
+  else if (type.lexeme == "string")
+  {
+    node->option_type = OptionType::String;
+  }
+  else if (type.lexeme == "choice")
+  {
+    node->option_type = OptionType::Choice;
+
+    if (!parse_string_literal_array(node->choices))
+    {
+      synchronize();
+
+      return nullptr;
+    }
+  }
+  else
+  {
+    emit(DiagnosticBuilder(DiagnosticSeverity::Error, DiagnosticCode::ExpectedOptionType)
+           .primary(type.span, "unknown option type '" + type.lexeme + "'")
+           .help("valid types: bool, int, string, choice [ \"a\", \"b\" ]")
+           .build());
+
+    synchronize();
+
+    return nullptr;
+  }
+
+  if (!match(TokenType::Equal))
+  {
+    emit(DiagnosticBuilder(DiagnosticSeverity::Error, DiagnosticCode::ExpectedExpression)
+           .primary(peek().span, "expected '=' followed by the default value here")
+           .secondary(name.span, "option declared here")
+           .build());
+
+    synchronize();
+
+    return nullptr;
   }
 
   node->default_value = parse_expression();
@@ -391,7 +507,7 @@ auto Parser::parse_option() -> OptionNode*
     emit(DiagnosticBuilder(DiagnosticSeverity::Error, DiagnosticCode::ExpectedExpression)
            .primary(peek().span, "expected option default value here")
            .secondary(name.span, "option declared here")
-           .help("provide a boolean, string, number, or identifier value")
+           .help("provide a default value matching the option type")
            .build());
 
     synchronize();
@@ -450,7 +566,7 @@ auto Parser::parse_variable() -> VariableNode*
     emit(DiagnosticBuilder(DiagnosticSeverity::Error, DiagnosticCode::ExpectedExpression)
            .primary(peek().span, "expected variable value here")
            .secondary(name.span, "variable declared here")
-           .help("provide a literal or identifier value")
+           .help("provide a literal, identifier, or concatenation value")
            .build());
 
     synchronize();
@@ -506,7 +622,7 @@ auto Parser::parse_conditional() -> ConditionalNode*
     emit(DiagnosticBuilder(DiagnosticSeverity::Error, DiagnosticCode::ExpectedExpression)
            .primary(peek().span, "expected condition expression here")
            .secondary(keyword.span, "conditional starts here")
-           .help("provide a boolean, variable, or option name")
+           .help("provide a boolean, option, or check expression")
            .build());
 
     synchronize();
@@ -552,46 +668,154 @@ auto Parser::parse_conditional() -> ConditionalNode*
   return node;
 }
 
-auto Parser::parse_include() -> IncludeNode*
+//
+// parse_string_literal_array: `[ "a", "b" ]` with string literals only.
+// Used by dependency bodies (components, links) and choice option types.
+// Returns false after emitting a diagnostic.
+//
+
+auto Parser::parse_string_literal_array(std::vector<std::string>& out) -> bool
 {
-  CHECK_FOR_PANIC();
-
-  const auto& keyword = advance();
-
-  auto* node = m_context.make<IncludeNode>();
-
-  node->path = parse_expression();
-
-  if (!node->path)
+  if (!match(TokenType::LBracket))
   {
-    emit(DiagnosticBuilder(DiagnosticSeverity::Error, DiagnosticCode::ExpectedIncludePath)
-           .primary(peek().span, "expected include path here")
-           .secondary(keyword.span, "include statement starts here")
-           .help("provide a string path or identifier referencing a build-system fragment")
+    emit(DiagnosticBuilder(DiagnosticSeverity::Error, DiagnosticCode::ExpectedOpeningBracket)
+           .primary(peek().span, "expected '[' here")
+           .help("provide an array of quoted strings")
            .build());
 
-    synchronize();
-
-    return nullptr;
+    return false;
   }
 
-  node->span = {.begin = keyword.span.begin, .end = node->path->span.end};
+  while (!check(TokenType::RBracket) && !is_at_end())
+  {
+    if (!check(TokenType::String))
+    {
+      emit(DiagnosticBuilder(DiagnosticSeverity::Error, DiagnosticCode::ExpectedLiteral)
+             .primary(peek().span, "expected a quoted string here")
+             .help("this array accepts string literals only")
+             .build());
 
-  return node;
+      return false;
+    }
+
+    const auto& value = advance();
+
+    out.push_back(value.lexeme);
+
+    if (!match(TokenType::Comma))
+    {
+      break;
+    }
+  }
+
+  if (!match(TokenType::RBracket))
+  {
+    emit(DiagnosticBuilder(DiagnosticSeverity::Error, DiagnosticCode::ExpectedClosingBracket)
+           .primary(peek().span, "expected ']' here")
+           .help("close the array using ']'")
+           .build());
+
+    return false;
+  }
+
+  return true;
 }
 
-auto Parser::parse_fetch_content() -> FetchContentNode*
+auto Parser::parse_fetch_body(FetchSpec& spec) -> bool
+{
+  if (!match(TokenType::LBrace))
+  {
+    emit(DiagnosticBuilder(DiagnosticSeverity::Error, DiagnosticCode::ExpectedOpeningBrace)
+           .primary(peek().span, "expected '{' here")
+           .help("fetch bodies look like: fetch { git \"...\" tag \"...\" }")
+           .build());
+
+    return false;
+  }
+
+  bool ok = true;
+
+  while (!check(TokenType::RBrace) && !is_at_end())
+  {
+    if (!check(TokenType::Identifier))
+    {
+      emit(DiagnosticBuilder(DiagnosticSeverity::Error, DiagnosticCode::ExpectedPropertyName)
+             .primary(peek().span, "expected fetch key here")
+             .help("valid fetch keys: git, url, tag, hash")
+             .build());
+
+      return false;
+    }
+
+    const auto& key = advance();
+
+    if (!check(TokenType::String))
+    {
+      emit(DiagnosticBuilder(DiagnosticSeverity::Error, DiagnosticCode::ExpectedLiteral)
+             .primary(peek().span, "expected a quoted string here")
+             .secondary(key.span, "fetch key declared here")
+             .help("fetch values are quoted strings")
+             .build());
+
+      return false;
+    }
+
+    const auto& value = advance();
+
+    if (key.lexeme == "git")
+    {
+      spec.git = value.lexeme;
+    }
+    else if (key.lexeme == "url")
+    {
+      spec.url = value.lexeme;
+    }
+    else if (key.lexeme == "tag")
+    {
+      spec.tag = value.lexeme;
+    }
+    else if (key.lexeme == "hash")
+    {
+      spec.hash = value.lexeme;
+    }
+    else
+    {
+      emit(DiagnosticBuilder(DiagnosticSeverity::Error, DiagnosticCode::UnknownBlockKey)
+             .primary(key.span, "unknown fetch key '" + key.lexeme + "'")
+             .help("valid fetch keys: git, url, tag, hash")
+             .build());
+
+      ok = false;
+
+      break;
+    }
+  }
+
+  if (!match(TokenType::RBrace))
+  {
+    emit(DiagnosticBuilder(DiagnosticSeverity::Error, DiagnosticCode::ExpectedClosingBrace)
+           .primary(peek().span, "expected '}' here")
+           .help("close the fetch body using '}'")
+           .build());
+
+    return false;
+  }
+
+  return ok;
+}
+
+auto Parser::parse_dependency() -> DependencyNode*
 {
   CHECK_FOR_PANIC();
 
   const auto& keyword = advance();
 
-  if (!check(TokenType::Identifier))
+  if (!check(TokenType::String))
   {
-    emit(DiagnosticBuilder(DiagnosticSeverity::Error, DiagnosticCode::ExpectedFetchContentName)
-           .primary(peek().span, "expected fetch_content name here")
-           .secondary(keyword.span, "fetch_content declaration starts here")
-           .help("provide an identifier naming the fetched package")
+    emit(DiagnosticBuilder(DiagnosticSeverity::Error, DiagnosticCode::ExpectedDependencyName)
+           .primary(peek().span, "expected quoted package name here")
+           .secondary(keyword.span, "dependency declaration starts here")
+           .help("provide a quoted package name, e.g. dependency \"fmt\"")
            .build());
 
     synchronize();
@@ -601,7 +825,162 @@ auto Parser::parse_fetch_content() -> FetchContentNode*
 
   const auto& name = advance();
 
-  auto* node = m_context.make<FetchContentNode>();
+  auto* node = m_context.make<DependencyNode>();
+
+  node->package     = name.lexeme;
+  node->symbol_name = m_context.intern(normalize_symbol_name(name.lexeme));
+
+  //
+  // block-less form: dependency "fmt"
+  //
+
+  if (!check(TokenType::LBrace))
+  {
+    node->span = {.begin = keyword.span.begin, .end = name.span.end};
+
+    return node;
+  }
+
+  advance();
+
+  while (!check(TokenType::RBrace) && !is_at_end())
+  {
+    if (m_panic_mode)
+    {
+      synchronize();
+    }
+
+    if (!check(TokenType::Identifier))
+    {
+      emit(DiagnosticBuilder(DiagnosticSeverity::Error, DiagnosticCode::ExpectedPropertyName)
+             .primary(peek().span, "expected dependency key here")
+             .help("valid keys: version, components, links, required, fetch")
+             .build());
+
+      synchronize();
+
+      break;
+    }
+
+    const auto& key = advance();
+
+    if (key.lexeme == "version")
+    {
+      if (!check(TokenType::String))
+      {
+        emit(DiagnosticBuilder(DiagnosticSeverity::Error, DiagnosticCode::ExpectedLiteral)
+               .primary(peek().span, "expected a quoted version constraint here")
+               .help("version constraints look like \">=1.2\"")
+               .build());
+
+        synchronize();
+
+        break;
+      }
+
+      node->version_constraint = advance().lexeme;
+    }
+    else if (key.lexeme == "components" || key.lexeme == "links")
+    {
+      std::vector<std::string> values;
+
+      if (!parse_string_literal_array(values))
+      {
+        synchronize();
+
+        break;
+      }
+
+      if (key.lexeme == "components")
+      {
+        node->components = std::move(values);
+      }
+      else
+      {
+        node->links = std::move(values);
+      }
+    }
+    else if (key.lexeme == "required")
+    {
+      if (!check(TokenType::KeywordTrue) && !check(TokenType::KeywordFalse))
+      {
+        emit(DiagnosticBuilder(DiagnosticSeverity::Error, DiagnosticCode::ExpectedLiteral)
+               .primary(peek().span, "expected true or false here")
+               .secondary(key.span, "'required' declared here")
+               .build());
+
+        synchronize();
+
+        break;
+      }
+
+      node->required = advance().type == TokenType::KeywordTrue;
+    }
+    else if (key.lexeme == "fetch")
+    {
+      FetchSpec spec;
+
+      spec.span = key.span;
+
+      if (!parse_fetch_body(spec))
+      {
+        synchronize();
+
+        break;
+      }
+
+      node->fetch = std::move(spec);
+    }
+    else
+    {
+      emit(DiagnosticBuilder(DiagnosticSeverity::Error, DiagnosticCode::UnknownBlockKey)
+             .primary(key.span, "unknown dependency key '" + key.lexeme + "'")
+             .help("valid keys: version, components, links, required, fetch")
+             .build());
+
+      synchronize();
+
+      break;
+    }
+  }
+
+  if (!match(TokenType::RBrace))
+  {
+    emit(DiagnosticBuilder(DiagnosticSeverity::Error, DiagnosticCode::ExpectedClosingBrace)
+           .primary(previous().span, "dependency body ends unexpectedly here")
+           .secondary(keyword.span, "dependency started here")
+           .help("add closing '}'")
+           .fixit(previous().span, "}")
+           .build());
+  }
+
+  node->span = {.begin = keyword.span.begin, .end = previous().span.end};
+
+  return node;
+}
+
+auto Parser::parse_generate() -> GenerateNode*
+{
+  CHECK_FOR_PANIC();
+
+  const auto& keyword = advance();
+
+  if (!check(TokenType::Identifier))
+  {
+    emit(DiagnosticBuilder(DiagnosticSeverity::Error, DiagnosticCode::ExpectedIdentifier)
+           .primary(peek().span, "expected generate name here")
+           .secondary(keyword.span, "generate declaration starts here")
+           .help("provide an identifier naming this generate block")
+           .build());
+
+    synchronize();
+
+    return nullptr;
+  }
+
+  const auto& name = advance();
+
+  auto* node = m_context.make<GenerateNode>();
 
   node->name = m_context.intern(name.lexeme);
 
@@ -609,8 +988,8 @@ auto Parser::parse_fetch_content() -> FetchContentNode*
   {
     emit(DiagnosticBuilder(DiagnosticSeverity::Error, DiagnosticCode::ExpectedOpeningBrace)
            .primary(peek().span, "expected '{' here")
-           .secondary(name.span, "fetch_content declared here")
-           .help("add '{' to begin fetch_content body")
+           .secondary(name.span, "generate declared here")
+           .help("add '{' to begin the generate body")
            .fixit({.begin = name.span.end, .end = name.span.end}, " {")
            .build());
 
@@ -626,50 +1005,92 @@ auto Parser::parse_fetch_content() -> FetchContentNode*
       synchronize();
     }
 
-    size_t before = m_current;
-
     if (!check(TokenType::Identifier))
     {
       emit(DiagnosticBuilder(DiagnosticSeverity::Error, DiagnosticCode::ExpectedPropertyName)
-             .primary(peek().span, "expected property name here")
-             .secondary(keyword.span, "fetch_content body started here")
-             .help("each entry inside fetch_content is a 'key value' pair, e.g. url \"...\"")
+             .primary(peek().span, "expected generate key here")
+             .help("valid keys: inputs, outputs, command")
              .build());
 
       synchronize();
 
-      if (m_current == before)
+      break;
+    }
+
+    const auto& key = advance();
+
+    if (key.lexeme == "inputs" || key.lexeme == "outputs")
+    {
+      auto* expression = parse_expression();
+
+      auto* array = dynamic_cast<ArrayNode*>(expression);
+
+      if (!array)
       {
-        advance();
+        emit(DiagnosticBuilder(DiagnosticSeverity::Error, DiagnosticCode::ExpectedOpeningBracket)
+               .primary(key.span, "'" + key.lexeme + "' requires an array of paths")
+               .help("write " + key.lexeme + " [ \"path\", ... ]")
+               .build());
+
+        synchronize();
+
+        break;
       }
 
-      continue;
+      if (key.lexeme == "inputs")
+      {
+        node->inputs = array;
+      }
+      else
+      {
+        node->outputs = array;
+      }
     }
-
-    auto* property = parse_property();
-
-    if (property)
+    else if (key.lexeme == "command")
     {
-      node->properties.push_back(property);
+      node->command = parse_expression();
+
+      if (!node->command)
+      {
+        emit(DiagnosticBuilder(DiagnosticSeverity::Error, DiagnosticCode::ExpectedExpression)
+               .primary(peek().span, "expected command string here")
+               .secondary(key.span, "'command' declared here")
+               .build());
+
+        synchronize();
+
+        break;
+      }
     }
-
-    if (m_current == before)
+    else
     {
-      advance();
+      emit(DiagnosticBuilder(DiagnosticSeverity::Error, DiagnosticCode::UnknownBlockKey)
+             .primary(key.span, "unknown generate key '" + key.lexeme + "'")
+             .help("valid keys: inputs, outputs, command")
+             .build());
+
+      synchronize();
+
+      break;
     }
   }
 
-  if (check(TokenType::RBrace))
-  {
-    advance();
-  }
-  else
+  if (!match(TokenType::RBrace))
   {
     emit(DiagnosticBuilder(DiagnosticSeverity::Error, DiagnosticCode::ExpectedClosingBrace)
-           .primary(previous().span, "fetch_content body ends unexpectedly here")
-           .secondary(keyword.span, "fetch_content started here")
+           .primary(previous().span, "generate body ends unexpectedly here")
+           .secondary(keyword.span, "generate started here")
            .help("add closing '}'")
            .fixit(previous().span, "}")
+           .build());
+  }
+
+  if (!node->outputs || !node->command)
+  {
+    emit(DiagnosticBuilder(DiagnosticSeverity::Error, DiagnosticCode::ExpectedPropertyValue)
+           .primary({.begin = keyword.span.begin, .end = previous().span.end},
+                    "generate block requires 'outputs' and 'command'")
+           .help("a generate block declares outputs [...] and a command string")
            .build());
   }
 
@@ -678,7 +1099,7 @@ auto Parser::parse_fetch_content() -> FetchContentNode*
   return node;
 }
 
-auto Parser::parse_package() -> PackageNode*
+auto Parser::parse_test() -> TestNode*
 {
   CHECK_FOR_PANIC();
 
@@ -686,10 +1107,10 @@ auto Parser::parse_package() -> PackageNode*
 
   if (!check(TokenType::String))
   {
-    emit(DiagnosticBuilder(DiagnosticSeverity::Error, DiagnosticCode::ExpectedPackageName)
-           .primary(peek().span, "expected package name here")
-           .secondary(keyword.span, "package declaration starts here")
-           .help("provide a quoted package name, e.g. package \"fmt\"")
+    emit(DiagnosticBuilder(DiagnosticSeverity::Error, DiagnosticCode::ExpectedTestName)
+           .primary(peek().span, "expected quoted test name here")
+           .secondary(keyword.span, "test declaration starts here")
+           .help("provide a quoted test name, e.g. test \"lexer\" { ... }")
            .build());
 
     synchronize();
@@ -699,10 +1120,267 @@ auto Parser::parse_package() -> PackageNode*
 
   const auto& name = advance();
 
-  auto* node = m_context.make<PackageNode>();
+  auto* node = m_context.make<TestNode>();
 
   node->name = m_context.intern(name.lexeme);
-  node->span = {.begin = keyword.span.begin, .end = name.span.end};
+
+  if (!match(TokenType::LBrace))
+  {
+    emit(DiagnosticBuilder(DiagnosticSeverity::Error, DiagnosticCode::ExpectedOpeningBrace)
+           .primary(peek().span, "expected '{' here")
+           .secondary(name.span, "test declared here")
+           .help("add '{' to begin the test body")
+           .fixit({.begin = name.span.end, .end = name.span.end}, " {")
+           .build());
+
+    synchronize();
+
+    return nullptr;
+  }
+
+  while (!check(TokenType::RBrace) && !is_at_end())
+  {
+    if (m_panic_mode)
+    {
+      synchronize();
+    }
+
+    if (!check(TokenType::Identifier))
+    {
+      emit(DiagnosticBuilder(DiagnosticSeverity::Error, DiagnosticCode::ExpectedPropertyName)
+             .primary(peek().span, "expected test key here")
+             .help("valid keys: run, args, timeout")
+             .build());
+
+      synchronize();
+
+      break;
+    }
+
+    const auto& key = advance();
+
+    if (key.lexeme == "run")
+    {
+      if (!check(TokenType::Identifier))
+      {
+        emit(DiagnosticBuilder(DiagnosticSeverity::Error, DiagnosticCode::ExpectedIdentifier)
+               .primary(peek().span, "expected a target name here")
+               .secondary(key.span, "'run' declared here")
+               .help("run names an executable target, e.g. run lexer_tests")
+               .build());
+
+        synchronize();
+
+        break;
+      }
+
+      const auto& target = advance();
+
+      auto* identifier = m_context.make<IdentifierNode>();
+
+      identifier->name = m_context.intern(target.lexeme);
+      identifier->span = target.span;
+
+      node->run_target = identifier;
+    }
+    else if (key.lexeme == "args")
+    {
+      auto* expression = parse_expression();
+
+      auto* array = dynamic_cast<ArrayNode*>(expression);
+
+      if (!array)
+      {
+        emit(DiagnosticBuilder(DiagnosticSeverity::Error, DiagnosticCode::ExpectedOpeningBracket)
+               .primary(key.span, "'args' requires an array of strings")
+               .help("write args [ \"--verbose\", ... ]")
+               .build());
+
+        synchronize();
+
+        break;
+      }
+
+      node->args = array;
+    }
+    else if (key.lexeme == "timeout")
+    {
+      if (!check(TokenType::Number))
+      {
+        emit(DiagnosticBuilder(DiagnosticSeverity::Error, DiagnosticCode::ExpectedLiteral)
+               .primary(peek().span, "expected a timeout in seconds here")
+               .secondary(key.span, "'timeout' declared here")
+               .build());
+
+        synchronize();
+
+        break;
+      }
+
+      const auto& seconds = advance();
+
+      std::int64_t parsed = 0;
+
+      const auto* begin = seconds.lexeme.data();
+      const auto* end   = begin + seconds.lexeme.size();
+
+      const auto conv = std::from_chars(begin, end, parsed);
+
+      node->timeout = conv.ec == std::errc{} ? parsed : std::int64_t{0};
+    }
+    else
+    {
+      emit(DiagnosticBuilder(DiagnosticSeverity::Error, DiagnosticCode::UnknownBlockKey)
+             .primary(key.span, "unknown test key '" + key.lexeme + "'")
+             .help("valid keys: run, args, timeout")
+             .build());
+
+      synchronize();
+
+      break;
+    }
+  }
+
+  if (!match(TokenType::RBrace))
+  {
+    emit(DiagnosticBuilder(DiagnosticSeverity::Error, DiagnosticCode::ExpectedClosingBrace)
+           .primary(previous().span, "test body ends unexpectedly here")
+           .secondary(keyword.span, "test started here")
+           .help("add closing '}'")
+           .fixit(previous().span, "}")
+           .build());
+  }
+
+  if (!node->run_target)
+  {
+    emit(DiagnosticBuilder(DiagnosticSeverity::Error, DiagnosticCode::ExpectedPropertyValue)
+           .primary({.begin = keyword.span.begin, .end = previous().span.end},
+                    "test block requires a 'run' target")
+           .help("run names the executable target the test executes")
+           .build());
+  }
+
+  node->span = {.begin = keyword.span.begin, .end = previous().span.end};
+
+  return node;
+}
+
+auto Parser::parse_subdir() -> SubdirNode*
+{
+  CHECK_FOR_PANIC();
+
+  const auto& keyword = advance();
+
+  if (!check(TokenType::String))
+  {
+    emit(DiagnosticBuilder(DiagnosticSeverity::Error, DiagnosticCode::ExpectedSubdirPath)
+           .primary(peek().span, "expected quoted directory path here")
+           .secondary(keyword.span, "subdir statement starts here")
+           .help("provide a quoted directory, e.g. subdir \"tests\"")
+           .build());
+
+    synchronize();
+
+    return nullptr;
+  }
+
+  const auto& path = advance();
+
+  auto* node = m_context.make<SubdirNode>();
+
+  node->path = path.lexeme;
+  node->span = {.begin = keyword.span.begin, .end = path.span.end};
+
+  return node;
+}
+
+auto Parser::parse_install_headers() -> InstallHeadersNode*
+{
+  CHECK_FOR_PANIC();
+
+  const auto& keyword = advance();
+
+  auto* node = m_context.make<InstallHeadersNode>();
+
+  auto* expression = parse_expression();
+
+  auto* array = dynamic_cast<ArrayNode*>(expression);
+
+  if (!array)
+  {
+    emit(DiagnosticBuilder(DiagnosticSeverity::Error, DiagnosticCode::ExpectedOpeningBracket)
+           .primary(peek().span, "expected an array of paths here")
+           .secondary(keyword.span, "install_headers starts here")
+           .help("write install_headers [ \"include/foo\", ... ]")
+           .build());
+
+    synchronize();
+
+    return nullptr;
+  }
+
+  node->files = array;
+  node->span  = {.begin = keyword.span.begin, .end = previous().span.end};
+
+  return node;
+}
+
+auto Parser::parse_install_data() -> InstallDataNode*
+{
+  CHECK_FOR_PANIC();
+
+  const auto& keyword = advance();
+
+  auto* node = m_context.make<InstallDataNode>();
+
+  auto* expression = parse_expression();
+
+  auto* array = dynamic_cast<ArrayNode*>(expression);
+
+  if (!array)
+  {
+    emit(DiagnosticBuilder(DiagnosticSeverity::Error, DiagnosticCode::ExpectedOpeningBracket)
+           .primary(peek().span, "expected an array of files here")
+           .secondary(keyword.span, "install_data starts here")
+           .help("write install_data [ \"docs/melon.1\" ] dir \"share/man/man1\"")
+           .build());
+
+    synchronize();
+
+    return nullptr;
+  }
+
+  node->files = array;
+
+  if (!check(TokenType::Identifier) || peek().lexeme != "dir")
+  {
+    emit(DiagnosticBuilder(DiagnosticSeverity::Error, DiagnosticCode::ExpectedInstallDir)
+           .primary(peek().span, "expected 'dir \"...\"' here")
+           .secondary(keyword.span, "install_data starts here")
+           .help("install_data requires a destination directory")
+           .build());
+
+    synchronize();
+
+    return nullptr;
+  }
+
+  advance();
+
+  if (!check(TokenType::String))
+  {
+    emit(DiagnosticBuilder(DiagnosticSeverity::Error, DiagnosticCode::ExpectedInstallDir)
+           .primary(peek().span, "expected a quoted directory here")
+           .help("write dir \"share/man/man1\"")
+           .build());
+
+    synchronize();
+
+    return nullptr;
+  }
+
+  node->dir  = advance().lexeme;
+  node->span = {.begin = keyword.span.begin, .end = previous().span.end};
 
   return node;
 }
@@ -811,43 +1489,6 @@ auto Parser::parse_property() -> PropertyNode*
   return node;
 }
 
-auto Parser::parse_identifier() -> IdentifierNode*
-{
-  CHECK_FOR_PANIC();
-
-  if (!check(TokenType::Identifier))
-  {
-    emit(DiagnosticBuilder(DiagnosticSeverity::Error, DiagnosticCode::ExpectedIdentifier)
-           .primary(peek().span, "expected identifier here")
-           .build());
-
-    return nullptr;
-  }
-
-  //
-  // consume identifier
-  //
-
-  const auto& token = advance();
-
-  if (!validate_identifier(token, "identifier"))
-  {
-    return nullptr;
-  }
-
-  //
-  // create node
-  //
-
-  auto* node = m_context.make<IdentifierNode>();
-
-  node->name = m_context.intern(token.lexeme);
-
-  node->span = token.span;
-
-  return node;
-}
-
 auto Parser::validate_identifier(const Token& token, const std::string& context) -> bool
 {
   //
@@ -878,10 +1519,17 @@ auto Parser::validate_identifier(const Token& token, const std::string& context)
     case TokenType::KeywordInterface:
     case TokenType::KeywordIf:
     case TokenType::KeywordElse:
-    case TokenType::KeywordNamespace:
     case TokenType::KeywordMessage:
-    case TokenType::KeywordInclude:
-    case TokenType::KeywordFetchContent:
+    case TokenType::KeywordOption:
+    case TokenType::KeywordLet:
+    case TokenType::KeywordRaw:
+    case TokenType::KeywordDependency:
+    case TokenType::KeywordCheck:
+    case TokenType::KeywordGenerate:
+    case TokenType::KeywordTest:
+    case TokenType::KeywordSubdir:
+    case TokenType::KeywordInstallHeaders:
+    case TokenType::KeywordInstallData:
     case TokenType::KeywordTrue:
     case TokenType::KeywordFalse:
 
@@ -1038,7 +1686,7 @@ auto Parser::parse_comparison() -> ExpressionNode*
 {
   CHECK_FOR_PANIC();
 
-  auto* left = parse_unary();
+  auto* left = parse_concat();
 
   if (!left)
   {
@@ -1065,7 +1713,7 @@ auto Parser::parse_comparison() -> ExpressionNode*
 
     advance();
 
-    auto* right = parse_unary();
+    auto* right = parse_concat();
 
     if (!right)
     {
@@ -1079,6 +1727,45 @@ auto Parser::parse_comparison() -> ExpressionNode*
 
     auto* node  = m_context.make<BinaryOpNode>();
     node->op    = op;
+    node->left  = left;
+    node->right = right;
+    node->span  = {.begin = left->span.begin, .end = right->span.end};
+
+    left = node;
+  }
+
+  return left;
+}
+
+auto Parser::parse_concat() -> ExpressionNode*
+{
+  CHECK_FOR_PANIC();
+
+  auto* left = parse_unary();
+
+  if (!left)
+  {
+    return nullptr;
+  }
+
+  while (check(TokenType::Plus))
+  {
+    advance();
+
+    auto* right = parse_unary();
+
+    if (!right)
+    {
+      emit(DiagnosticBuilder(DiagnosticSeverity::Error, DiagnosticCode::ExpectedExpression)
+             .primary(peek().span, "expected expression after '+'")
+             .help("provide a right-hand operand")
+             .build());
+
+      return left;
+    }
+
+    auto* node  = m_context.make<BinaryOpNode>();
+    node->op    = BinaryOperator::Concat;
     node->left  = left;
     node->right = right;
     node->span  = {.begin = left->span.begin, .end = right->span.end};
@@ -1172,7 +1859,16 @@ auto Parser::parse_primary() -> ExpressionNode*
   }
 
   //
-  // identifier expressions
+  // feature checks: check has_header "unistd.h"
+  //
+
+  if (check(TokenType::KeywordCheck))
+  {
+    return parse_check_expression();
+  }
+
+  //
+  // identifier and attribute expressions
   //
 
   if (check(TokenType::Identifier))
@@ -1193,6 +1889,47 @@ auto Parser::parse_primary() -> ExpressionNode*
   return nullptr;
 }
 
+auto Parser::parse_check_expression() -> CheckNode*
+{
+  CHECK_FOR_PANIC();
+
+  const auto& keyword = advance();
+
+  if (!check(TokenType::Identifier))
+  {
+    emit(DiagnosticBuilder(DiagnosticSeverity::Error, DiagnosticCode::ExpectedIdentifier)
+           .primary(peek().span, "expected a check kind here")
+           .secondary(keyword.span, "check expression starts here")
+           .help("valid checks: has_header, has_function, has_flag")
+           .build());
+
+    return nullptr;
+  }
+
+  const auto& kind = advance();
+
+  auto* node = m_context.make<CheckNode>();
+
+  node->check_kind = m_context.intern(kind.lexeme);
+
+  node->argument = parse_primary();
+
+  if (!node->argument)
+  {
+    emit(DiagnosticBuilder(DiagnosticSeverity::Error, DiagnosticCode::ExpectedExpression)
+           .primary(peek().span, "expected check argument here")
+           .secondary(kind.span, "check kind declared here")
+           .help("provide the header, function, or flag to probe")
+           .build());
+
+    return nullptr;
+  }
+
+  node->span = {.begin = keyword.span.begin, .end = node->argument->span.end};
+
+  return node;
+}
+
 auto Parser::parse_literal() -> ExpressionNode*
 {
   if (!check(TokenType::String) && !check(TokenType::Number) && !check(TokenType::KeywordTrue) &&
@@ -1209,9 +1946,9 @@ auto Parser::parse_literal() -> ExpressionNode*
   const auto& token = advance();
 
   //
-  // strings get a second look — if the lexeme contains `${name}` segments
-  // we lift it into an InterpolatedStringNode so BindingPass can validate
-  // each referenced name. Plain strings stay LiteralNode.
+  // strings get a second look — if the lexeme contains unescaped `${...}`
+  // segments we lift it into an InterpolatedStringNode so the configure step
+  // can resolve each referenced path. Plain strings stay LiteralNode.
   //
 
   if (token.type == TokenType::String)
@@ -1273,10 +2010,12 @@ auto Parser::parse_literal() -> ExpressionNode*
 auto Parser::build_string_expression(const Token& token) -> ExpressionNode*
 {
   //
-  // scan the post-escape lexeme for `${ident}` segments. We use byte indices
-  // inside the lexeme rather than source spans because escapes may have
-  // shifted column counts — the token's overall span still covers the literal,
-  // which is precise enough for diagnostics on the string as a whole.
+  // scan the post-escape lexeme for `${path}` segments. `\$` (kept as two
+  // bytes by the lexer) produces a literal '$' and never starts an
+  // interpolation. We use byte indices inside the lexeme rather than source
+  // spans because escapes may have shifted column counts — the token's
+  // overall span still covers the literal, which is precise enough for
+  // diagnostics on the string as a whole.
   //
 
   const std::string& text = token.lexeme;
@@ -1291,6 +2030,15 @@ auto Parser::build_string_expression(const Token& token) -> ExpressionNode*
 
   while (i < text.size())
   {
+    if (text[i] == '\\' && i + 1 < text.size() && text[i + 1] == '$')
+    {
+      buffer += '$';
+
+      i += 2;
+
+      continue;
+    }
+
     if (text[i] == '$' && i + 1 < text.size() && text[i + 1] == '{')
     {
       const std::size_t close = text.find('}', i + 2);
@@ -1299,8 +2047,7 @@ auto Parser::build_string_expression(const Token& token) -> ExpressionNode*
       {
         //
         // unterminated `${...}` — treat as literal text and let the rest of
-        // the file lex/parse so we don't cascade. Diagnostics for malformed
-        // interpolations could be added later.
+        // the file lex/parse so we don't cascade.
         //
 
         buffer.append(text, i, std::string::npos);
@@ -1310,7 +2057,7 @@ auto Parser::build_string_expression(const Token& token) -> ExpressionNode*
         break;
       }
 
-      const std::string_view name{text.data() + i + 2, close - (i + 2)};
+      const std::string_view path{text.data() + i + 2, close - (i + 2)};
 
       if (!buffer.empty())
       {
@@ -1326,8 +2073,7 @@ auto Parser::build_string_expression(const Token& token) -> ExpressionNode*
       StringSegment segment;
 
       segment.kind = StringSegmentKind::Interpolation;
-      segment.text = std::string(name);
-      segment.name = m_context.intern(name);
+      segment.text = std::string(path);
       segment.span = token.span;
 
       segments.push_back(std::move(segment));
@@ -1354,7 +2100,7 @@ auto Parser::build_string_expression(const Token& token) -> ExpressionNode*
     auto* literal = m_context.make<LiteralNode>();
 
     literal->type  = LiteralType::String;
-    literal->value = text;
+    literal->value = buffer;
     literal->span  = token.span;
 
     return literal;
@@ -1791,15 +2537,18 @@ void Parser::synchronize()
       case TokenType::KeywordStaticLibrary:
       case TokenType::KeywordSharedLibrary:
       case TokenType::KeywordInterface:
-      case TokenType::KeywordNamespace:
       case TokenType::KeywordRaw:
       case TokenType::KeywordIf:
       case TokenType::KeywordElse:
       case TokenType::KeywordOption:
       case TokenType::KeywordLet:
       case TokenType::KeywordMessage:
-      case TokenType::KeywordInclude:
-      case TokenType::KeywordFetchContent:
+      case TokenType::KeywordDependency:
+      case TokenType::KeywordGenerate:
+      case TokenType::KeywordTest:
+      case TokenType::KeywordSubdir:
+      case TokenType::KeywordInstallHeaders:
+      case TokenType::KeywordInstallData:
       case TokenType::RBrace:
       case TokenType::Identifier:
       case TokenType::RBracket:

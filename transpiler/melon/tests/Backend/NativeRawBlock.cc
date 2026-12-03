@@ -1,120 +1,33 @@
 #include <catch2/catch_test_macros.hpp>
 
+#include <sstream>
+
 #include <Melon/Backend/BackendContext.hpp>
 #include <Melon/Backend/BackendLoweringPass.hpp>
 #include <Melon/Backend/Backends/CMakeBackend.hpp>
 #include <Melon/CLI/FrontendPipeline.hpp>
-#include <sstream>
 
-TEST_CASE("cmake backend emits target native raw blocks")
+namespace
 {
-  const std::string source = R"(
-    project "app" {
-      executable "app" {
-        raw {
-          find_package(Threads REQUIRED)
-          set(APP_FEATURE ON)
-          option(APP_VERBOSE "Verbose app" OFF)
-          include(GNUInstallDirs)
-          message(STATUS "${CMAKE_CXX_COMPILER_ID}")
-        }
-      }
-    }
-  )";
 
-  auto result = Melon::FrontendPipeline::graph_source("native-raw.melon", source);
-
-  REQUIRE(result.success);
-  REQUIRE(result.semantic_diagnostics.empty());
-
-  Melon::BackendContext backend_context;
-  Melon::BackendLoweringPass lowering{backend_context};
-
-  auto backend_graph = lowering.run(result.build_graph);
-
-  std::stringstream stream;
-
-  Melon::CMakeBackend backend;
-
-  backend.emit(stream, backend_graph);
-
-  const auto output = stream.str();
-
-  REQUIRE(output.find("find_package(Threads REQUIRED)") != std::string::npos);
-  REQUIRE(output.find("set(APP_FEATURE ON)") != std::string::npos);
-  REQUIRE(output.find("option(APP_VERBOSE \"Verbose app\" OFF)") != std::string::npos);
-  REQUIRE(output.find("include(GNUInstallDirs)") != std::string::npos);
-  REQUIRE(output.find("message(STATUS \"${CMAKE_CXX_COMPILER_ID}\")") != std::string::npos);
-}
-
-TEST_CASE("cmake backend honours @WS, @FORMAT and @LINT directives in raw blocks")
+auto render(const std::string& source) -> std::string
 {
-  const std::string source = R"(
-    project "app" {
-      raw {
-        @WS:2
-            set(WS_DEMO on)
-        @FORMAT:off
-            set(messy   thing)
-        @FORMAT:on
-        @LINT:disable C0301
-            set(LINT_DEMO ok)
-      }
-    }
-  )";
-
-  auto result = Melon::FrontendPipeline::graph_source("directives.melon", source);
-
-  REQUIRE(result.success);
-  REQUIRE(result.semantic_diagnostics.empty());
-
-  Melon::BackendContext      backend_context;
-  Melon::BackendLoweringPass lowering{backend_context};
-
-  auto backend_graph = lowering.run(result.build_graph);
-
-  std::stringstream stream;
-
-  Melon::CMakeBackend backend;
-
-  backend.emit(stream, backend_graph);
-
-  const auto output = stream.str();
+  auto result = Melon::FrontendPipeline::graph_source("raw.melon", source);
 
   //
-  // @WS:2 is sticky, so every set(...) line inside the block should
-  // have exactly two leading spaces.
+  // on-disk sources do not exist in these tests, so filesystem validation
+  // may emit G003/G005; every other error is a real failure.
   //
-  REQUIRE(output.find("\n  set(WS_DEMO on)") != std::string::npos);
-  REQUIRE(output.find("\n  set(messy   thing)") != std::string::npos);
-  REQUIRE(output.find("\n  set(LINT_DEMO ok)") != std::string::npos);
 
-  REQUIRE(output.find("# cmake-format: off") != std::string::npos);
-  REQUIRE(output.find("# cmake-format: on") != std::string::npos);
-  REQUIRE(output.find("# cmake-lint: disable=C0301") != std::string::npos);
-  REQUIRE(output.find("@WS") == std::string::npos);
-  REQUIRE(output.find("@FORMAT") == std::string::npos);
-  REQUIRE(output.find("@LINT") == std::string::npos);
-}
-
-TEST_CASE("@WS:off mid-block restores verbatim indentation for subsequent lines")
-{
-  const std::string source = R"(
-    project "app" {
-      raw {
-        @WS:0
-            set(A 1)
-            set(B 2)
-        @WS:off
-            set(C 3)
-      }
+  for (const auto& diagnostic : result.semantic_diagnostics)
+  {
+    if (diagnostic.severity == Melon::DiagnosticSeverity::Error &&
+        diagnostic.code != Melon::DiagnosticCode::MissingSourceFile &&
+        diagnostic.code != Melon::DiagnosticCode::InvalidIncludeDirectory)
+    {
+      FAIL("unexpected error diagnostic");
     }
-  )";
-
-  auto result = Melon::FrontendPipeline::graph_source("ws-off.melon", source);
-
-  REQUIRE(result.success);
-  REQUIRE(result.semantic_diagnostics.empty());
+  }
 
   Melon::BackendContext      backend_context;
   Melon::BackendLoweringPass lowering{backend_context};
@@ -123,12 +36,83 @@ TEST_CASE("@WS:off mid-block restores verbatim indentation for subsequent lines"
 
   std::stringstream   stream;
   Melon::CMakeBackend backend;
+
   backend.emit(stream, backend_graph);
 
-  const auto output = stream.str();
-
-  REQUIRE(output.find("\nset(A 1)") != std::string::npos);
-  REQUIRE(output.find("\nset(B 2)") != std::string::npos);
-  REQUIRE(output.find("            set(C 3)") != std::string::npos);
+  return stream.str();
 }
 
+} // namespace
+
+TEST_CASE("cmake backend emits cmake-tagged raw blocks verbatim, dedented")
+{
+  const std::string source = R"(
+    project "app" {
+      executable "app" {
+        sources ["main.cpp"]
+
+        raw cmake {
+          # cmake-format: off
+          set(VERY   ALIGNED)
+          set(OTHER  HERE)
+          # cmake-format: on
+        }
+      }
+    }
+  )";
+
+  const auto output = render(source);
+
+  //
+  // formatter pragmas are ordinary comments — written literally, emitted
+  // literally. The block is dedented to its shallowest line.
+  //
+
+  REQUIRE(output.find("# cmake-format: off") != std::string::npos);
+  REQUIRE(output.find("# cmake-format: on") != std::string::npos);
+  REQUIRE(output.find("\nset(VERY   ALIGNED)\n") != std::string::npos);
+  REQUIRE(output.find("\nset(OTHER  HERE)\n") != std::string::npos);
+}
+
+TEST_CASE("cmake backend skips raw blocks tagged for other backends")
+{
+  const std::string source = R"(
+    project "app" {
+      executable "app" {
+        sources ["main.cpp"]
+      }
+
+      raw ninja {
+        pool link_pool
+          depth = 2
+      }
+    }
+  )";
+
+  const auto output = render(source);
+
+  REQUIRE(output.find("link_pool") == std::string::npos);
+}
+
+TEST_CASE("raw blocks can be disabled by configure-time conditions")
+{
+  const std::string source = R"(
+    project "app" {
+      option enable_cpack : bool = false "CPack"
+
+      if enable_cpack {
+        raw cmake {
+          include(CPack)
+        }
+      }
+
+      executable "app" {
+        sources ["main.cpp"]
+      }
+    }
+  )";
+
+  const auto output = render(source);
+
+  REQUIRE(output.find("CPack") == std::string::npos);
+}

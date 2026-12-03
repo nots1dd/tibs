@@ -96,7 +96,7 @@ TEST_CASE("hide_warnings silences warnings without touching errors or notes")
                           Melon::DiagnosticCode::UnknownProperty);
 
   const auto note = make(Melon::DiagnosticSeverity::Note,
-                         Melon::DiagnosticCode::UnusedRawDirective);
+                         Melon::DiagnosticCode::ToolchainUnavailable);
 
   REQUIRE_FALSE(filter.effective(warning).has_value());
   REQUIRE(filter.effective(error) == Melon::DiagnosticSeverity::Error);
@@ -110,7 +110,7 @@ TEST_CASE("hide_notes silences notes only")
   filter.hide_notes = true;
 
   const auto note = make(Melon::DiagnosticSeverity::Note,
-                         Melon::DiagnosticCode::UnusedRawDirective);
+                         Melon::DiagnosticCode::ToolchainUnavailable);
 
   const auto warning = make(Melon::DiagnosticSeverity::Warning,
                             Melon::DiagnosticCode::UnresolvedIdentifier);
@@ -129,7 +129,7 @@ TEST_CASE("warnings_as_errors upgrades Warning to Error")
                             Melon::DiagnosticCode::UnresolvedIdentifier);
 
   const auto note = make(Melon::DiagnosticSeverity::Note,
-                         Melon::DiagnosticCode::UnusedRawDirective);
+                         Melon::DiagnosticCode::ToolchainUnavailable);
 
   REQUIRE(filter.effective(warning) == Melon::DiagnosticSeverity::Error);
 

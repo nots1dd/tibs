@@ -61,9 +61,7 @@ auto RecursiveASTVisitor::visit_conditional(ConditionalNode& node) -> void
 {
   //
   // walk the condition first so passes that depend on identifier resolution
-  // (BindingPass, sema validators) see it. The previous implementation
-  // skipped this; the resulting bug was that `if some_typo { ... }` parsed
-  // and lowered without ever raising a diagnostic.
+  // see it; skipping it used to let `if some_typo { ... }` through silently.
   //
 
   if (node.condition)
@@ -88,22 +86,50 @@ auto RecursiveASTVisitor::visit_conditional(ConditionalNode& node) -> void
   }
 }
 
-auto RecursiveASTVisitor::visit_include(IncludeNode& node) -> void
+auto RecursiveASTVisitor::visit_generate(GenerateNode& node) -> void
 {
-  if (node.path)
+  if (node.inputs)
   {
-    node.path->accept(*this);
+    node.inputs->accept(*this);
+  }
+
+  if (node.outputs)
+  {
+    node.outputs->accept(*this);
+  }
+
+  if (node.command)
+  {
+    node.command->accept(*this);
   }
 }
 
-auto RecursiveASTVisitor::visit_fetch_content(FetchContentNode& node) -> void
+auto RecursiveASTVisitor::visit_test(TestNode& node) -> void
 {
-  for (auto* property : node.properties)
+  if (node.run_target)
   {
-    if (property)
-    {
-      property->accept(*this);
-    }
+    node.run_target->accept(*this);
+  }
+
+  if (node.args)
+  {
+    node.args->accept(*this);
+  }
+}
+
+auto RecursiveASTVisitor::visit_install_headers(InstallHeadersNode& node) -> void
+{
+  if (node.files)
+  {
+    node.files->accept(*this);
+  }
+}
+
+auto RecursiveASTVisitor::visit_install_data(InstallDataNode& node) -> void
+{
+  if (node.files)
+  {
+    node.files->accept(*this);
   }
 }
 
@@ -118,14 +144,11 @@ auto RecursiveASTVisitor::visit_array(ArrayNode& node) -> void
   }
 }
 
-auto RecursiveASTVisitor::visit_namespace(NamespaceNode& node) -> void
+auto RecursiveASTVisitor::visit_check(CheckNode& node) -> void
 {
-  for (auto* statement : node.statements)
+  if (node.argument)
   {
-    if (statement)
-    {
-      statement->accept(*this);
-    }
+    node.argument->accept(*this);
   }
 }
 

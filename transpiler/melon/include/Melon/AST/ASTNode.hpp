@@ -17,15 +17,17 @@ enum class ASTNodeKind
   Project,
   Target,
   Property,
-  Namespace,
   NativeBlock,
   Option,
   Variable,
   Message,
   Conditional,
-  Include,
-  FetchContent,
-  Package,
+  Dependency,
+  Generate,
+  Test,
+  Subdir,
+  InstallHeaders,
+  InstallData,
 
   //
   // expressions
@@ -35,7 +37,8 @@ enum class ASTNodeKind
   InterpolatedString,
   Array,
   Identifier,
-  QualifiedIdentifier,
+  Attribute,
+  Check,
   UnaryOp,
   BinaryOp
 };

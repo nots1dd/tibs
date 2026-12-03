@@ -4,7 +4,11 @@
 #include <fstream>
 #include <sstream>
 
+#include <toml++/toml.hpp>
+
 #include <Tibs/Error.hpp>
+#include <Tibs/Package/DependencySource.hpp>
+#include <Tibs/Package/TomlString.hpp>
 
 namespace Tibs::Package
 {
@@ -28,14 +32,14 @@ auto Lockfile::serialize(const std::vector<ResolvedDependency>& resolved) -> std
   {
     if (!value.empty())
     {
-      out << key << " = \"" << value << "\"\n";
+      out << key << " = \"" << toml_escape(value) << "\"\n";
     }
   };
 
   for (const auto& dep : sorted)
   {
     out << "\n[[package]]\n";
-    out << "name = \"" << dep.name << "\"\n";
+    out << "name = \"" << toml_escape(dep.name) << "\"\n";
     out << "source = \"" << to_string(dep.kind) << "\"\n";
     field("url", dep.source_url);
     field("ref", dep.requested_ref);
@@ -62,113 +66,66 @@ auto Lockfile::write(const std::filesystem::path& path,
 namespace
 {
 
-auto strip(std::string text) -> std::string
+auto value_or(const toml::table& table, const char* key) -> std::string
 {
-  const auto begin = text.find_first_not_of(" \t\r\n");
-
-  if (begin == std::string::npos)
-  {
-    return {};
-  }
-
-  return text.substr(begin, text.find_last_not_of(" \t\r\n") - begin + 1);
-}
-
-//
-// Parse a `key = "value"` line into its (key, unquoted value). Returns false if
-// the line is not in that shape (comment, blank, table header, …).
-//
-auto parse_field(const std::string& line, std::string& key, std::string& value) -> bool
-{
-  const auto eq = line.find('=');
-
-  if (eq == std::string::npos)
-  {
-    return false;
-  }
-
-  key = strip(line.substr(0, eq));
-
-  auto raw = strip(line.substr(eq + 1));
-
-  if (raw.size() >= 2 && raw.front() == '"' && raw.back() == '"')
-  {
-    raw = raw.substr(1, raw.size() - 2);
-  }
-
-  value = raw;
-
-  return !key.empty();
+  return table[key].value_or(std::string{});
 }
 
 } // namespace
 
 auto Lockfile::read(const std::filesystem::path& path) -> std::vector<ResolvedDependency>
 {
-  std::ifstream stream(path);
+  std::error_code ec;
 
-  if (!stream)
+  if (!std::filesystem::exists(path, ec))
   {
     return {}; // no lockfile yet — caller resolves from scratch
   }
 
-  std::vector<ResolvedDependency> packages;
-  std::string                     line;
+  toml::table root;
 
-  while (std::getline(stream, line))
+  try
   {
-    const auto trimmed = strip(line);
+    root = toml::parse_file(path.string());
+  }
+  catch (const toml::parse_error& error)
+  {
+    //
+    // The lockfile is the source of truth for pinned builds; silently treating
+    // a corrupt one as "no pins" would re-resolve from the network and mask the
+    // problem. Fail loudly instead.
+    //
+    throw TibsError("failed to parse lockfile '" + path.string() +
+                    "': " + std::string(error.description()));
+  }
 
-    if (trimmed.empty() || trimmed.front() == '#')
+  std::vector<ResolvedDependency> packages;
+
+  const auto* entries = root.get_as<toml::array>("package");
+
+  if (entries == nullptr)
+  {
+    return {};
+  }
+
+  for (const auto& node : *entries)
+  {
+    const auto* table = node.as_table();
+
+    if (table == nullptr)
     {
       continue;
     }
 
-    if (trimmed == "[[package]]")
-    {
-      packages.emplace_back();
-      continue;
-    }
+    ResolvedDependency dep;
+    dep.name          = value_or(*table, "name");
+    dep.kind          = from_string(value_or(*table, "source")).value_or(SourceKind::Git);
+    dep.source_url    = value_or(*table, "url");
+    dep.requested_ref = value_or(*table, "ref");
+    dep.resolved_rev  = value_or(*table, "rev");
+    dep.link_target   = value_or(*table, "link");
 
-    if (packages.empty())
-    {
-      continue; // stray field before any [[package]] header
-    }
-
-    std::string key;
-    std::string value;
-
-    if (!parse_field(trimmed, key, value))
-    {
-      continue;
-    }
-
-    auto& dep = packages.back();
-
-    if (key == "name")
-    {
-      dep.name = value;
-    }
-    else if (key == "source")
-    {
-      dep.kind = from_string(value).value_or(SourceKind::Git);
-    }
-    else if (key == "url")
-    {
-      dep.source_url = value;
-    }
-    else if (key == "ref")
-    {
-      dep.requested_ref = value;
-    }
-    else if (key == "rev")
-    {
-      dep.resolved_rev = value;
-    }
-    else if (key == "link")
-    {
-      dep.link_target = value;
-    }
+    packages.push_back(std::move(dep));
   }
 
   return packages;

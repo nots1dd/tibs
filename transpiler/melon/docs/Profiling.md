@@ -123,10 +123,11 @@ Wrap any block with `PipelineProfiler::instance().scope("name")`. The scope auto
 The semantic/graph/backend managers currently record a single bucket for the whole manager (e.g. `graph-validate` covers four passes). To break that down, give each pass its own scope:
 
 ```cpp
-// Inside SemanticPassManager::run:
-for (auto& pass : m_passes) {
-  auto _stage = PipelineProfiler::instance().scope("sema." + pass->name());
-  pass->run(unit);
+// each semantic pass runs over every translation unit (root + subdir
+// children), so the natural place is the pipeline's per-unit loop:
+for (auto* unit : units) {
+  auto _stage = PipelineProfiler::instance().scope("sema." + pass.name());
+  pass.run(unit->unit);
 }
 ```
 

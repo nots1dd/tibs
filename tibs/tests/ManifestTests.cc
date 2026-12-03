@@ -80,3 +80,18 @@ TEST_CASE("a dependency with multiple sources is rejected", "[manifest]")
 
   std::filesystem::remove(path);
 }
+
+TEST_CASE("a git dependency with both tag and branch is rejected", "[manifest]")
+{
+  const auto path = std::filesystem::temp_directory_path() / "tibs_ambiguous_manifest.toml";
+
+  {
+    std::ofstream stream(path);
+    stream << "[project]\nname = \"ambiguous\"\n\n[dependencies]\n"
+              "x = { git = \"u\", tag = \"v1\", branch = \"main\" }\n";
+  }
+
+  CHECK_THROWS(Manifest::load(path));
+
+  std::filesystem::remove(path);
+}

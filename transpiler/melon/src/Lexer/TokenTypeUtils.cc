@@ -43,11 +43,14 @@ auto token_type_to_string(TokenType type) -> std::string_view
     case TokenType::Colon:
       return "Colon";
 
-    case TokenType::ColonColon:
-      return "ColonColon";
-
     case TokenType::Equal:
       return "Equal";
+
+    case TokenType::Dot:
+      return "Dot";
+
+    case TokenType::Plus:
+      return "Plus";
 
     case TokenType::Bang:
       return "Bang";
@@ -88,9 +91,6 @@ auto token_type_to_string(TokenType type) -> std::string_view
     case TokenType::KeywordSharedLibrary:
       return "KW:SharedLibrary";
 
-    case TokenType::KeywordNamespace:
-      return "KW:Namespace";
-
     case TokenType::KeywordPublic:
       return "KW:Public";
 
@@ -118,14 +118,26 @@ auto token_type_to_string(TokenType type) -> std::string_view
     case TokenType::KeywordMessage:
       return "KW:Message";
 
-    case TokenType::KeywordInclude:
-      return "KW:Include";
+    case TokenType::KeywordDependency:
+      return "KW:Dependency";
 
-    case TokenType::KeywordFetchContent:
-      return "KW:FetchContent";
+    case TokenType::KeywordCheck:
+      return "KW:Check";
 
-    case TokenType::KeywordPackage:
-      return "KW:Package";
+    case TokenType::KeywordGenerate:
+      return "KW:Generate";
+
+    case TokenType::KeywordTest:
+      return "KW:Test";
+
+    case TokenType::KeywordSubdir:
+      return "KW:Subdir";
+
+    case TokenType::KeywordInstallHeaders:
+      return "KW:InstallHeaders";
+
+    case TokenType::KeywordInstallData:
+      return "KW:InstallData";
 
     case TokenType::KeywordTrue:
       return "KW:True";

@@ -1,0 +1,134 @@
+project "melon" {
+    version   "0.5.0"
+    languages [cpp]
+    cpp_std   23
+
+    // required for sanitizers + static libraries
+    pic true
+
+    // sanitizer options (TSAN is incompatible with ASAN and LSAN)
+    option asan : bool = true  "Enable AddressSanitizer"
+    option ubsan : bool = true "Enable UndefinedBehaviorSanitizer"
+    option tsan  : bool = false "Enable ThreadSanitizer"
+    option lsan  : bool = true "Enable LeakSanitizer"
+
+    // external dependencies
+    dependency "catch2" {
+        fetch {
+            git "https://github.com/catchorg/Catch2.git"
+            tag  "v3.8.1"
+        }
+        links ["Catch2::Catch2WithMain"]
+    }
+
+    dependency "cli11" {
+        fetch {
+            git "https://github.com/CLIUtils/CLI11.git"
+            tag  "v2.4.2"
+        }
+        links ["CLI11::CLI11"]
+    }
+
+    dependency "nlohmann_json"
+
+    interface "melon_sanitizers" {
+        if asan and not tsan {
+            compile_options interface [
+                "-fsanitize=address",
+                "-fno-omit-frame-pointer",
+                "-fsanitize-address-use-after-scope"
+            ]
+            link_options interface ["-fsanitize=address"]
+        }
+
+        if ubsan and not tsan {
+            compile_options interface ["-fsanitize=undefined"]
+            link_options    interface ["-fsanitize=undefined"]
+        }
+
+        if tsan {
+            compile_options interface ["-fsanitize=thread"]
+            link_options    interface ["-fsanitize=thread"]
+        }
+
+        if lsan and not tsan {
+            compile_options interface ["-fsanitize=leak"]
+            link_options    interface ["-fsanitize=leak"]
+        }
+    }
+
+    static_library "melon_core" {
+        sources [
+            "src/Lexer/*.cc",
+
+            "src/CLI/*.cc",
+            "src/CLI/Commands/*.cc",
+
+            "src/Diagnostics/*.cc",
+
+            "src/AST/*.cc",
+
+            "src/Sema/*.cc",
+            "src/Sema/Passes/*.cc",
+
+            "src/Graph/*.cc",
+            "src/Graph/Passes/*.cc",
+
+            "src/Backend/*.cc",
+            "src/Backend/Backends/*.cc",
+            "src/Backend/Passes/*.cc",
+
+            "src/Parser/*.cc",
+
+            "src/Eval/*.cc",
+
+            "src/Support/*.cc",
+        ]
+
+        include_dirs public [
+            "include"
+        ]
+
+        compile_options private [
+            "-Wall",
+            "-Wextra",
+            "-Wpedantic",
+            "-Wconversion",
+            "-Wsign-conversion",
+            "-Wshadow",
+            "-Wcast-align",
+            "-Wunused",
+            "-Wnull-dereference",
+            "-Wdouble-promotion",
+            "-Wformat=2",
+            "-Wnon-virtual-dtor",
+            "-Woverloaded-virtual"
+        ]
+
+        deps [cli11, nlohmann_json]
+    }
+
+    // main executable
+    executable "melon" {
+        sources [
+            "src/main.cpp"
+        ]
+
+        deps [
+            melon_core,
+            melon_sanitizers,
+        ]
+
+        install true
+    }
+
+    subdir "tests"
+
+    raw cmake {
+        set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+    }
+
+    install_data ["docs/melon.1"] dir "share/man/man1"
+
+    message "melon ${project.version} configured — asan=${asan} ubsan=${ubsan} tsan=${tsan} lsan=${lsan}"
+}

@@ -17,6 +17,8 @@ add_executable(tibs_tests
     ManifestTests.cc
     PackageTests.cc
     CacheTests.cc
+    ResolverTests.cc
+    VendorTests.cc
 )
 
 target_link_libraries(tibs_tests

@@ -1,5 +1,8 @@
 #include <Tibs/Package/GitSource.hpp>
 
+#include <sstream>
+#include <vector>
+
 #include <Tibs/Error.hpp>
 #include <Tibs/Package/Cache.hpp>
 #include <Tibs/Process.hpp>
@@ -9,6 +12,12 @@ namespace Tibs::Package
 
 namespace
 {
+
+struct RemoteRef
+{
+  std::string commit; // first column of an ls-remote line
+  std::string name;   // full ref name (second column)
+};
 
 auto trim(const std::string& text) -> std::string
 {
@@ -26,29 +35,81 @@ auto trim(const std::string& text) -> std::string
 
 //
 // Resolve a tag/branch to its exact commit via the remote, without a local
-// clone. Returns empty if the ref does not exist on the remote (caller then
-// treats the ref as if it were already a commit hash).
+// clone. The full ref list is matched client-side so the disambiguation rules
+// are exact (ls-remote's own pattern matching is a loose suffix match, and its
+// line order would pin an annotated tag's *tag object* rather than the commit
+// it points to). Returns empty if the ref does not exist on the remote (the
+// caller then treats the ref as if it were already a commit hash).
+//
+// Priority for a non-empty ref, mirroring what users mean by "pin this tag":
+//
+//   1. refs/tags/<ref>^{}   — the peeled commit of an annotated tag
+//   2. refs/tags/<ref>      — a lightweight tag (the commit itself)
+//   3. refs/heads/<ref>     — a branch head
 //
 auto resolve_remote_commit(const std::string& url, const std::string& ref) -> std::string
 {
-  const auto query = ref.empty() ? std::string("HEAD") : ref;
-
-  const auto result = Process::capture({"git", "ls-remote", url, query});
+  const auto result = Process::capture({"git", "ls-remote", url});
 
   if (!result.ok())
   {
     throw TibsError("git ls-remote failed for '" + url + "' (is git installed and the URL valid?)");
   }
 
-  const auto trimmed = trim(result.output);
+  std::vector<RemoteRef> remote_refs;
 
-  if (trimmed.empty())
+  std::istringstream lines(result.output);
+  std::string        line;
+
+  while (std::getline(lines, line))
   {
-    return {};
+    const auto trimmed = trim(line);
+
+    if (trimmed.empty())
+    {
+      continue;
+    }
+
+    const auto separator = trimmed.find_first_of(" \t");
+
+    if (separator == std::string::npos)
+    {
+      continue;
+    }
+
+    remote_refs.push_back(
+      {.commit = trimmed.substr(0, separator), .name = trim(trimmed.substr(separator + 1))});
   }
 
-  // First token of the first line is the commit hash.
-  return trimmed.substr(0, trimmed.find_first_of(" \t"));
+  const auto find_ref = [&](const std::string& name) -> std::string
+  {
+    for (const auto& remote : remote_refs)
+    {
+      if (remote.name == name)
+      {
+        return remote.commit;
+      }
+    }
+
+    return {};
+  };
+
+  if (ref.empty())
+  {
+    return find_ref("HEAD");
+  }
+
+  const std::string tag = "refs/tags/" + ref;
+
+  for (const std::string& candidate : {tag + "^{}", tag, "refs/heads/" + ref})
+  {
+    if (const auto commit = find_ref(candidate); !commit.empty())
+    {
+      return commit;
+    }
+  }
+
+  return {};
 }
 
 } // namespace

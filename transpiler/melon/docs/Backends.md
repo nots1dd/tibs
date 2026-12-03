@@ -33,14 +33,17 @@ A handful of source-side conveniences (glob patterns, string interpolation, lang
 | Source feature | Resolved by | Backends see |
 |---|---|---|
 | `sources [ "src/*.cc" ]` | `GlobExpansionPass` (`src/Graph/Passes/GlobExpansionPass.cc`) | A flat list of absolute file paths. No `file(GLOB)` in CMake output, no wildcard rules in Ninja. |
-| `cpp_standard 23` at project scope | `GraphLoweringPass::lower_directive` | A `Variable` directive (`set(CMAKE_CXX_STANDARD 23)`) the CMake backend emits directly. Ninja flags it as B003 — `set` is configure-time. |
-| `${name}` interpolation in literals | `GraphLoweringPass::expression_to_string` | A pre-stitched string containing literal `${name}` tokens that the *target* runtime expands (CMake at configure time, Ninja never — see Ninja caveats). |
+| `cpp_std 23` at project scope | `GraphLoweringPass::apply_project_defaults` | A per-target standard on every non-interface target that did not override it. |
+| `${path}` interpolation in literals | `Evaluator` (`src/Eval/Evaluator.cc`) | The resolved text. Unresolved paths are hard errors before any backend runs. |
+| `if` / `option` / `let` / `message` | `GraphLoweringPass` + `ConfigContext` | Nothing at all — the configure step evaluated them. Only taken branches survive. |
+| `check has_header "x.h"` | `ProbeEngine` (`src/Eval/ProbeEngine.cc`) | A concrete boolean. |
+| `dependency "x"` | `GraphLoweringPass` + `ProbeEngine` (pkg-config, git) | A resolved `ExternalDependency` with found/cflags/libs or a fetched source tree. |
 
 This is the architectural point: every "what files does this target actually compile" question is answered once, in graph land, regardless of which backend will write the build file. Adding a Meson backend tomorrow inherits glob expansion for free.
 
 ## 2. The Subset Model
 
-Every backend declares a **subset** of Melon that it is willing to translate. CMakeBackend's subset is "everything"; NinjaBackend's subset is "static compile/link only, no configure-time constructs". A construct that falls outside a backend's subset is handled in one of three ways:
+Every backend declares a **subset** of Melon that it is willing to translate. The configure step resolves options, conditions, interpolation, checks, and discovery before any backend runs, so the subsets are wide: CMakeBackend's subset is "everything", and NinjaBackend's subset is "everything except fetched dependencies that ship no `melon.build`". A construct that falls outside a backend's subset is handled in one of three ways:
 
 | Disposition | When to use | Where the diagnostic comes from |
 |---|---|---|
@@ -96,7 +99,7 @@ These are hard rejections — CMake would emit invalid syntax if we let them thr
 
 Source: `src/Backend/Backends/NinjaBackend.cc`, validation: `src/Backend/Passes/NinjaValidationPass.cc`.
 
-**Subset: post-resolution build commands only.** Ninja is a build *executor*, not a generator. It expects a file with fully-baked commands, exact inputs, and exact outputs. Anything that needs a CMake configure pass — variables, options, find_package, generator expressions, configure-time conditionals — falls outside the subset.
+**Subset: the whole resolved graph, minus foreign fetched dependencies.** The configure step hands Ninja a fully-baked graph — exact commands, exact inputs, exact outputs — which is precisely Ninja's native model. The old skip list (`option`, `let`, `message`, `if`/`else`, `raw`, `include`, `fetch_content`, `package`, conditional properties, `${...}`) is gone entirely.
 
 **Inside the subset (translated):**
 
@@ -104,36 +107,32 @@ Source: `src/Backend/Backends/NinjaBackend.cc`, validation: `src/Backend/Passes/
 |---|---|
 | `executable`, `static_library`, `shared_library` | `build $builddir/<output>: link_exe \| link_static \| link_shared <objs>` |
 | `interface` target | `build <name>: phony` (no inputs); usage requirements flow into consumers via the visibility walk |
-| `sources` | One `build <obj>: cxx_compile <src>` per source. `.c` files use `cc_compile`. |
-| `include_dirs` (with visibility) | `includes_<target> = -I<path> ...`. PUBLIC/INTERFACE entries inherited by direct consumers. |
-| `defines` (with visibility) | `defines_<target> = -D<value> ...`. Same propagation. |
-| `compile_options` (with visibility) | `cflags_<target> = -<flag> ...`. Same propagation. |
-| `link` (raw library names) | `-l<name>` for bare names, `-l<Tail>` for `Ns::Tail` imported-target syntax, verbatim for entries starting with `-` or containing `/`. |
-| `depends` (Melon-tracked targets) | Static archive of the dep is added as a link input. |
+| `sources` | One `build <obj>: cxx_compile <src>` per source. `.c` files use `cc_compile`. Generated sources compile from `$builddir/`. |
+| `include_dirs`, `defines`, `compile_options`, `link_options` (with visibility) | per-target `includes_<t>` / `defines_<t>` / `cflags_<t>` / `libs_<t>` variables; PUBLIC/INTERFACE entries inherited by direct consumers |
+| `deps` (Melon targets) | The dep's artifact becomes a link input |
+| `deps` (external dependencies) | pkg-config `cflags`/`libs` baked into the consumer's compile/link lines |
+| `deps` (raw strings) | `-l<name>` for bare names, `-l<Tail>` for `Ns::Tail`, verbatim for `-` flags and paths |
 | `aliases` | `build <alias>: phony <output>` |
-| `cpp_standard`, `c_standard`, `fortran_standard` | Prepended to compile flags as `-std=c++N` / `-std=cN` |
+| `c_std` / `cpp_std` / `fortran_std` | Prepended to compile flags as `-std=c++N` / `-std=cN` |
+| `pic` | `-fPIC` on the target's compiles |
+| `output_name` | Renames the emitted artifact |
+| `generate` | `rule generate_<name>` + `build $builddir/<outputs>: generate_<name> <inputs>` |
+| `test` | `rule run_test` + `build test_<name>: run_test <exe>` + a `test` phony |
+| `install` | `install_exec` / `install_file` rules + an `install` phony, driven by `prefix` (default `/usr/local`) |
+| `raw ninja` | verbatim; other tags silently ignored |
 
-**Outside the subset (skipped with comment + B003 Warning):**
+**Outside the subset:**
 
 | Melon | Why Ninja can't | What you see |
 |---|---|---|
-| `option NAME = default "desc"` | CMake-configure-time variable; Ninja has no equivalent | `# skipped (no Ninja equivalent): option NAME` + B003 |
-| `let NAME = expr` | Configure-time variable | `# skipped: let / standard NAME` + B003 |
-| `message "..."` | Configure-time print | `# skipped: message` + B003 |
-| `if`/`else` | Configure-time control flow | `# skipped: if/else (configure-time)` + B003 |
-| `raw { ... }` (project or target scope) | Verbatim CMake syntax | `# skipped: raw block ...` + B003 |
-| `include "path.cmake"` | Loads CMake code | `# skipped: include <path>` + B003 |
-| `fetch_content NAME { ... }` | Requires a downloader and a generator | `# skipped: fetch_content NAME` + B003 |
-| `package "NAME"` | Requires `find_package` resolution | `# skipped: package NAME` + B003 |
-| String interpolation `${var}` | Holds for *Melon* variables passed through; for CMake-side variables defined in raw blocks, the unresolved `${name}` stays in the output and Ninja will not expand it | Currently no diagnostic; the unresolved name appears verbatim in the Ninja file |
-| Conditional `TargetProperty` (compile_options/link/defines inside `if`) | Requires runtime conditional logic Ninja does not have | `# skipped: conditional target property on <target>` + B003 |
-| Per-target `native_blocks` | Raw CMake on a target | `# skipped: raw block #N on target '<name>'` + B003 |
+| `dependency { fetch }` where the fetched project ships no `melon.build` | Ninja cannot lower a CMake project's sources | `B003` warning; the dep is skipped |
+| a required system dependency pkg-config cannot find | Ninja has no configure-time discovery of its own | `B005` error |
 
-**Known limitations beyond the skip list:**
+**Known limitations:**
 
-- **One-hop visibility propagation only.** `compute_effective` walks each target's direct dependencies once and inherits their PUBLIC/INTERFACE entries. Deeper chains (A depends on B depends on C; A wants C's PUBLIC entries) are not transitively chased. The mitigation is to declare the intermediate hop explicitly: have A depend on both B and C.
-- **Heuristic linker mapping.** `link [ "fmt::fmt" ]` becomes `-lfmt` (namespace stripped). If the actual library is not on the linker's default search path, the build will fail. Use a path-qualified entry to be explicit: `link [ "/usr/local/lib/libfmt.a" ]`.
-- **`${...}` interpolations pass through.** Names that resolve to a Melon `let` or `option` produce a Ninja-side `$name` reference (Ninja's variable syntax), but currently every `${var}` is emitted as-is. Ninja will not expand `${var}` — this is a gap and a future validation pass could flag it.
+- **One-hop visibility propagation only.** `compute_effective` walks each target's direct dependencies once and inherits their PUBLIC/INTERFACE entries. Deeper chains need the intermediate hop declared explicitly.
+- **Heuristic linker mapping.** `deps [ "fmt::fmt" ]` becomes `-lfmt`. If the library is not on the linker's default search path, spell out a path-qualified entry instead.
+- **Install rules are POSIX-flavored** (`install -Dm644/755`), matching the rest of the backend's shell assumptions.
 
 ## 5. Adding a New Backend
 
@@ -159,17 +158,11 @@ To add a backend (call it `Foo`):
 | Code | Severity (default) | Meaning |
 |---|---|---|
 | `B001 UnsupportedBackendTarget` | Error | Target kind cannot be produced by this backend (none currently rejected, but reserved) |
-| `B002 InvalidBackendState` | Error | Internal — the lowered graph violates an invariant a backend depends on (e.g. dangling target pointer; non-interface target with no sources for CMake) |
-| `B003 UnsupportedBackendFeature` | Warning | Construct lies outside the backend's subset; backend emits a comment and continues |
+| `B002 InvalidBackendState` | Error | Internal — the lowered graph violates an invariant a backend depends on (e.g. non-interface target with no sources for CMake) |
+| `B003 UnsupportedBackendFeature` | Warning | Construct lies outside the backend's subset; the backend drops it and continues. Today this fires only for fetched dependencies that ship no `melon.build` when targeting Ninja. |
 | `B004 InvalidBackendTargetName` | Error | Target name violates backend-specific naming rules |
-
-`B003` is the most frequently emitted in practice — every Ninja invocation against a real Melon source produces at least one. The `--suppress B003` flag silences it project-wide for users who already know what their Ninja output is missing. `--Werror` turns every `B003` into an Error and aborts; useful in CI to enforce that a project's Melon source is ready to migrate to Ninja before flipping the default.
+| `B005 DependencyUnavailable` | Error | A required dependency was not found at transpile time and this backend needs concrete flags for it (Ninja) |
 
 ## 7. The Inline Comment vs. the Diagnostic
 
-NinjaBackend writes a `# skipped (no Ninja equivalent): ...` comment in the output for every Skip-class construct, in addition to the validation-pass diagnostic. These serve different audiences:
-
-- The **diagnostic** goes to the developer running `melon backend`. It includes the source span, a help line, and can be silenced with `--suppress`.
-- The **comment** lives in the generated `build.ninja` file. It survives long after the developer has run melon — useful when someone is reading the build file directly (debugging a CI failure, auditing what flags actually got applied, etc.).
-
-Both halves are produced from the same logical source-of-truth: NinjaValidationPass's enumeration of unsupported kinds. The comment writer in NinjaBackend mirrors that enumeration. Keeping the lists in sync is a manual concern at the moment; the tests in `tests/Backend/NinjaValidation.cc` and `tests/Backend/NinjaEmission.cc` exercise the same source through both paths, so a drift would surface there.
+The retired v1 language emitted `# skipped` comments into Ninja output for every unsupported construct; the current model has no such surface. The only inline comments a backend writes today are none at all — raw blocks for other backends are ignored silently by design, and the configure step eliminated every other skip category. Diagnostics remain the single reporting channel.

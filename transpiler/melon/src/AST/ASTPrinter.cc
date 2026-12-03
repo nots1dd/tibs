@@ -1,18 +1,22 @@
 #include <Melon/AST/ASTPrinter.hpp>
 #include <Melon/AST/ArrayNode.hpp>
+#include <Melon/AST/AttributeNode.hpp>
 #include <Melon/AST/BinaryOpNode.hpp>
-#include <Melon/AST/BuildDirectiveNodes.hpp>
+#include <Melon/AST/DeclarationNodes.hpp>
+#include <Melon/AST/CheckNode.hpp>
+#include <Melon/AST/DependencyNode.hpp>
+#include <Melon/AST/GenerateNode.hpp>
 #include <Melon/AST/IdentifierNode.hpp>
+#include <Melon/AST/InstallNodes.hpp>
 #include <Melon/AST/InterpolatedStringNode.hpp>
 #include <Melon/AST/LiteralNode.hpp>
 #include <Melon/AST/LiteralUtils.hpp>
-#include <Melon/AST/NamespaceNode.hpp>
 #include <Melon/AST/NativeBlockNode.hpp>
-#include <Melon/AST/PackageNode.hpp>
 #include <Melon/AST/ProjectNode.hpp>
 #include <Melon/AST/PropertyNode.hpp>
-#include <Melon/AST/QualifiedIdentifierNode.hpp>
+#include <Melon/AST/SubdirNode.hpp>
 #include <Melon/AST/TargetNode.hpp>
+#include <Melon/AST/TestNode.hpp>
 #include <Melon/AST/TranslationUnit.hpp>
 #include <Melon/AST/UnaryOpNode.hpp>
 #include <sstream>
@@ -94,13 +98,32 @@ void ASTPrinter::visit_native_block(NativeBlockNode& node)
 {
   indent();
 
-  m_stream << "NativeBlock(\"" << node.code << "\")\n";
+  m_stream << "NativeBlock(tag=" << node.backend_tag.view() << ", \"" << node.code << "\")\n";
 }
 
 void ASTPrinter::visit_option(OptionNode& node)
 {
   indent();
-  m_stream << "Option(\"" << node.name.view() << "\")\n";
+
+  const char* type = "bool";
+
+  switch (node.option_type)
+  {
+    case OptionType::Bool:
+      type = "bool";
+      break;
+    case OptionType::Int:
+      type = "int";
+      break;
+    case OptionType::String:
+      type = "string";
+      break;
+    case OptionType::Choice:
+      type = "choice";
+      break;
+  }
+
+  m_stream << "Option(\"" << node.name.view() << "\" : " << type << ")\n";
 }
 
 void ASTPrinter::visit_variable(VariableNode& node)
@@ -122,6 +145,11 @@ void ASTPrinter::visit_conditional(ConditionalNode& node)
 
   ++m_indent;
 
+  if (node.condition)
+  {
+    node.condition->accept(*this);
+  }
+
   for (auto* statement : node.then_statements)
   {
     statement->accept(*this);
@@ -135,34 +163,93 @@ void ASTPrinter::visit_conditional(ConditionalNode& node)
   --m_indent;
 }
 
-void ASTPrinter::visit_include(IncludeNode& node)
+void ASTPrinter::visit_dependency(DependencyNode& node)
 {
   indent();
-  m_stream << "Include\n";
+  m_stream << "Dependency(\"" << node.package << "\"";
+  if (node.fetch)
+  {
+    m_stream << " fetch";
+  }
+  m_stream << ")\n";
+}
+
+void ASTPrinter::visit_generate(GenerateNode& node)
+{
+  indent();
+  m_stream << "Generate(" << node.name.view() << ")\n";
 
   ++m_indent;
 
-  if (node.path)
+  if (node.inputs)
   {
-    node.path->accept(*this);
+    node.inputs->accept(*this);
+  }
+
+  if (node.outputs)
+  {
+    node.outputs->accept(*this);
+  }
+
+  if (node.command)
+  {
+    node.command->accept(*this);
   }
 
   --m_indent;
 }
 
-void ASTPrinter::visit_fetch_content(FetchContentNode& node)
+void ASTPrinter::visit_test(TestNode& node)
 {
   indent();
-  m_stream << "FetchContent(\"" << node.name.view() << "\")\n";
+  m_stream << "Test(\"" << node.name.view() << "\")\n";
 
   ++m_indent;
 
-  for (auto* property : node.properties)
+  if (node.run_target)
   {
-    if (property)
-    {
-      property->accept(*this);
-    }
+    node.run_target->accept(*this);
+  }
+
+  if (node.args)
+  {
+    node.args->accept(*this);
+  }
+
+  --m_indent;
+}
+
+void ASTPrinter::visit_subdir(SubdirNode& node)
+{
+  indent();
+  m_stream << "Subdir(\"" << node.path << "\")\n";
+}
+
+void ASTPrinter::visit_install_headers(InstallHeadersNode& node)
+{
+  indent();
+  m_stream << "InstallHeaders\n";
+
+  ++m_indent;
+
+  if (node.files)
+  {
+    node.files->accept(*this);
+  }
+
+  --m_indent;
+}
+
+void ASTPrinter::visit_install_data(InstallDataNode& node)
+{
+  indent();
+  m_stream << "InstallData(dir=\"" << node.dir << "\")\n";
+
+  ++m_indent;
+
+  if (node.files)
+  {
+    node.files->accept(*this);
   }
 
   --m_indent;
@@ -198,17 +285,17 @@ void ASTPrinter::visit_identifier(IdentifierNode& node)
   m_stream << "Identifier(\"" << node.name.view() << "\")\n";
 }
 
-void ASTPrinter::visit_qualified_identifier(QualifiedIdentifierNode& node)
+void ASTPrinter::visit_attribute(AttributeNode& node)
 {
   indent();
 
-  m_stream << "QualifiedIdentifier(\"";
+  m_stream << "Attribute(\"";
 
   for (size_t i = 0; i < node.parts.size(); ++i)
   {
     if (i != 0)
     {
-      m_stream << "::";
+      m_stream << ".";
     }
 
     m_stream << node.parts[i].view();
@@ -217,17 +304,17 @@ void ASTPrinter::visit_qualified_identifier(QualifiedIdentifierNode& node)
   m_stream << "\")\n";
 }
 
-void ASTPrinter::visit_namespace(NamespaceNode& node)
+void ASTPrinter::visit_check(CheckNode& node)
 {
   indent();
 
-  m_stream << "Namespace(\"" << node.name.view() << "\")\n";
+  m_stream << "Check(" << node.check_kind.view() << ")\n";
 
   ++m_indent;
 
-  for (const auto& statement : node.statements)
+  if (node.argument)
   {
-    statement->accept(*this);
+    node.argument->accept(*this);
   }
 
   --m_indent;
@@ -293,13 +380,6 @@ void ASTPrinter::visit_interpolated_string(InterpolatedStringNode& node)
   }
 
   --m_indent;
-}
-
-void ASTPrinter::visit_package(PackageNode& node)
-{
-  indent();
-
-  m_stream << "Package(\"" << node.name.view() << "\")\n";
 }
 
 auto ASTPrinter::to_string(const TranslationUnit& unit) -> std::string

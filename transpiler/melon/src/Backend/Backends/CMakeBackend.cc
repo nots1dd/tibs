@@ -2,9 +2,7 @@
 #include <Melon/Backend/Backends/CMakeBackend.hpp>
 #include <Melon/Config/Version.hpp>
 #include <Melon/Support/TopoSort.hpp>
-#include <algorithm>
 #include <array>
-#include <cctype>
 #include <chrono>
 #include <ctime>
 #include <functional>
@@ -15,35 +13,6 @@ namespace Melon
 
 namespace
 {
-
-auto fetch_content_key_to_cmake(const std::string& key) -> std::string
-{
-  if (key == "url" || key == "git" || key == "repository")
-  {
-    return "GIT_REPOSITORY";
-  }
-
-  if (key == "tag" || key == "branch" || key == "ref" || key == "commit")
-  {
-    return "GIT_TAG";
-  }
-
-  if (key == "hash")
-  {
-    return "URL_HASH";
-  }
-
-  //
-  // pass-through: uppercase the key so the directive remains
-  // backend-extensible without needing to know every keyword.
-  //
-  std::string uppercased = key;
-
-  std::ranges::transform(uppercased, uppercased.begin(), [](unsigned char c) -> char
-                         { return static_cast<char>(std::toupper(c)); });
-
-  return uppercased;
-}
 
 //
 // group items by CMake-style visibility. Default visibility folds into
@@ -88,7 +57,7 @@ auto bucket_by_visibility(const std::vector<T>& items) -> VisibilityBuckets<T>
 
 //
 // emit the three visibility groups for a target_*(...) command. `emit_item`
-// renders one entry into the stream (e.g. an include path or a dep name).
+// renders one entry into the stream.
 //
 
 template <typename T>
@@ -137,25 +106,84 @@ auto emit_visibility_groups(std::ostream& stream, const std::string& command,
 }
 
 //
-// wrap a value in quotes unless it already looks like a quoted
-// string or a CMake variable expansion.
+// one-liner wrapper around emit_visibility_groups for the common "render
+// each item to a string" case; the five list properties all lower through
+// this.
 //
-auto quote_path(const std::string& value) -> std::string
+
+template <typename T, typename Render>
+auto emit_list(std::ostream& stream, const char* command, const std::string& target_name,
+               const std::vector<T>& items, Render render) -> void
 {
-  if (value.empty())
+  if (items.empty())
   {
-    return "\"\"";
+    return;
   }
 
-  if (value.front() == '"' || value.front() == '<')
+  emit_visibility_groups<T>(stream, command, target_name, bucket_by_visibility(items),
+                            [&render](std::ostream& out, const T& item) { out << render(item); });
+}
+
+//
+// link names for an external dependency: explicit `links` when given, else
+// the conventional <name>::<name> imported target.
+//
+
+auto link_names_for(const ExternalDependency& dependency) -> std::vector<std::string>
+{
+  if (!dependency.links.empty())
   {
-    return value;
+    return dependency.links;
   }
 
-  return "\"" + value + "\"";
+  return {dependency.name + "::" + dependency.name};
+}
+
+//
+// the minimum-version argument find_package understands: strip a leading
+// >= or == constraint operator. Other operators have no find_package
+// equivalent and are simply not forwarded (the transpile-time check already
+// enforced them).
+//
+
+auto find_package_version(const ExternalDependency& dependency) -> std::string
+{
+  if (!dependency.version_constraint)
+  {
+    return {};
+  }
+
+  const auto& constraint = *dependency.version_constraint;
+
+  if (constraint.starts_with(">=") || constraint.starts_with("=="))
+  {
+    return constraint.substr(2);
+  }
+
+  return {};
 }
 
 } // namespace
+
+auto CMakeBackend::render_path(const std::filesystem::path& path, const BackendGraph& graph,
+                               bool generated) const -> std::string
+{
+  if (generated)
+  {
+    return "${CMAKE_CURRENT_BINARY_DIR}/" + path.generic_string();
+  }
+
+  std::error_code ec;
+
+  const auto relative = std::filesystem::relative(path, graph.root_dir, ec);
+
+  if (!ec && !relative.empty() && relative.native().front() != '.')
+  {
+    return relative.generic_string();
+  }
+
+  return path.generic_string();
+}
 
 auto CMakeBackend::emit(std::ostream& stream, const BackendGraph& graph) -> void
 {
@@ -173,9 +201,69 @@ auto CMakeBackend::emit(std::ostream& stream, const BackendGraph& graph) -> void
 
   stream << "cmake_minimum_required(VERSION 3.20)\n";
 
-  stream << "project(" << graph.project_name << ")\n\n";
+  stream << "project(" << graph.project_name;
 
-  emit_directives(stream, graph.directives);
+  if (!graph.project_version.empty())
+  {
+    stream << " VERSION " << graph.project_version;
+  }
+
+  if (!graph.languages.empty())
+  {
+    stream << " LANGUAGES";
+
+    for (const auto& language : graph.languages)
+    {
+      if (language == "c")
+      {
+        stream << " C";
+      }
+      else if (language == "cpp")
+      {
+        stream << " CXX";
+      }
+      else if (language == "fortran")
+      {
+        stream << " Fortran";
+      }
+    }
+  }
+
+  stream << ")\n\n";
+
+  const bool needs_install_dirs =
+    !graph.installs.empty() ||
+    std::ranges::any_of(graph.targets, [](const BackendTarget* t) { return t && t->install; });
+
+  if (needs_install_dirs)
+  {
+    stream << "include(GNUInstallDirs)\n\n";
+  }
+
+  emit_dependencies_decl(stream, graph);
+
+  //
+  // project-scope raw blocks for this backend
+  //
+
+  for (const auto& block : graph.raw_blocks)
+  {
+    if (block.backend_tag != "cmake")
+    {
+      continue;
+    }
+
+    stream << block.code;
+
+    if (block.code.empty() || block.code.back() != '\n')
+    {
+      stream << '\n';
+    }
+
+    stream << '\n';
+  }
+
+  emit_generates(stream, graph);
 
   //
   // topo order so a dep is always emitted before its consumer; CMake's
@@ -198,12 +286,121 @@ auto CMakeBackend::emit(std::ostream& stream, const BackendGraph& graph) -> void
   {
     if (target)
     {
-      emit_target(stream, *target);
+      emit_target(stream, *target, graph);
     }
+  }
+
+  emit_tests(stream, graph);
+
+  emit_install(stream, graph);
+}
+
+auto CMakeBackend::emit_dependencies_decl(std::ostream& stream, const BackendGraph& graph) -> void
+{
+  for (const auto& dependency : graph.dependencies)
+  {
+    if (dependency.fetched)
+    {
+      //
+      // sources were fetched at transpile time into .melon/deps/<name>
+      //
+
+      std::error_code ec;
+
+      const auto relative =
+        std::filesystem::relative(dependency.source_dir, graph.root_dir, ec);
+
+      const auto rendered = (!ec && !relative.empty()) ? relative.generic_string()
+                                                       : dependency.source_dir;
+
+      stream << "add_subdirectory(" << rendered << ")\n\n";
+
+      continue;
+    }
+
+    stream << "find_package(" << dependency.package;
+
+    const auto version = find_package_version(dependency);
+
+    if (!version.empty())
+    {
+      stream << ' ' << version;
+    }
+
+    if (dependency.required)
+    {
+      stream << " REQUIRED";
+    }
+
+    if (!dependency.components.empty())
+    {
+      stream << " COMPONENTS";
+
+      for (const auto& component : dependency.components)
+      {
+        stream << ' ' << component;
+      }
+    }
+
+    stream << ")\n\n";
   }
 }
 
-auto CMakeBackend::emit_target(std::ostream& stream, const BackendTarget& target) -> void
+auto CMakeBackend::emit_generates(std::ostream& stream, const BackendGraph& graph) -> void
+{
+  for (const auto& rule : graph.generates)
+  {
+    stream << "add_custom_command(\n    OUTPUT";
+
+    for (const auto& output : rule.outputs)
+    {
+      stream << "\n        ${CMAKE_CURRENT_BINARY_DIR}/" << output;
+    }
+
+    //
+    // the command string is a shell line; route it through sh so quoting and
+    // pipes behave the same on every backend.
+    //
+
+    stream << "\n    COMMAND sh -c \"";
+
+    for (char c : rule.command)
+    {
+      if (c == '"' || c == '\\')
+      {
+        stream << '\\';
+      }
+
+      stream << c;
+    }
+
+    stream << "\"\n";
+
+    if (!rule.inputs.empty())
+    {
+      stream << "    DEPENDS";
+
+      for (const auto& input : rule.inputs)
+      {
+        std::filesystem::path path{input};
+
+        if (path.is_relative() && !rule.root_dir.empty())
+        {
+          path = rule.root_dir / path;
+        }
+
+        stream << "\n        " << render_path(path, graph, false);
+      }
+
+      stream << "\n";
+    }
+
+    stream << ")\n\n";
+  }
+}
+
+auto CMakeBackend::emit_target(std::ostream& stream, const BackendTarget& target,
+                               const BackendGraph& graph) -> void
 {
   switch (target.type)
   {
@@ -224,65 +421,43 @@ auto CMakeBackend::emit_target(std::ostream& stream, const BackendTarget& target
       break;
   }
 
-  emit_sources(stream, target);
+  emit_sources(stream, target, graph);
 
   stream << ")\n\n";
 
-  emit_include_dirs(stream, target);
+  emit_list(stream, "target_include_directories", target.name, target.include_dirs,
+            [](const BackendIncludeDirectory& i) { return i.path.generic_string(); });
 
-  emit_defines(stream, target);
+  emit_list(stream, "target_compile_definitions", target.name, target.defines,
+            [](const BackendDefine& d) { return d.value; });
 
-  emit_compile_options(stream, target);
+  emit_list(stream, "target_compile_options", target.name, target.compile_options,
+            [](const BackendCompileOption& o) { return o.value; });
 
-  //
-  // depends and link both lower to target_link_libraries; we emit them as
-  // separate calls so CMake's diagnostics point at the right source field.
-  //
+  emit_list(stream, "target_link_options", target.name, target.link_options,
+            [](const BackendLinkLibrary& o) { return o.value; });
 
   emit_dependencies(stream, target);
 
-  emit_link_libraries(stream, target);
+  emit_external_dependencies(stream, target, graph);
 
-  emit_standards(stream, target);
+  emit_list(stream, "target_link_libraries", target.name, target.link_libraries,
+            [](const BackendLinkLibrary& l) { return l.value; });
+
+  emit_target_properties(stream, target);
 
   emit_aliases(stream, target);
 
   emit_native_blocks(stream, target);
-
-  emit_directives(stream, target.directives);
 }
 
-auto CMakeBackend::emit_sources(std::ostream& stream, const BackendTarget& target) -> void
+auto CMakeBackend::emit_sources(std::ostream& stream, const BackendTarget& target,
+                                const BackendGraph& graph) -> void
 {
   for (const auto& source : target.sources)
   {
-    stream << "    " << source.path.generic_string() << '\n';
+    stream << "    " << render_path(source.path, graph, source.generated) << '\n';
   }
-}
-
-auto CMakeBackend::emit_include_dirs(std::ostream& stream, const BackendTarget& target) -> void
-{
-  if (target.include_dirs.empty())
-  {
-    return;
-  }
-
-  emit_visibility_groups<BackendIncludeDirectory>(
-    stream, "target_include_directories", target.name, bucket_by_visibility(target.include_dirs),
-    [](std::ostream& out, const BackendIncludeDirectory& include) -> void
-    { out << include.path.generic_string(); });
-}
-
-auto CMakeBackend::emit_defines(std::ostream& stream, const BackendTarget& target) -> void
-{
-  if (target.defines.empty())
-  {
-    return;
-  }
-
-  emit_visibility_groups<BackendDefine>(
-    stream, "target_compile_definitions", target.name, bucket_by_visibility(target.defines),
-    [](std::ostream& out, const BackendDefine& define) -> void { out << define.value; });
 }
 
 auto CMakeBackend::emit_dependencies(std::ostream& stream, const BackendTarget& target) -> void
@@ -310,33 +485,43 @@ auto CMakeBackend::emit_dependencies(std::ostream& stream, const BackendTarget& 
   }
 
   emit_visibility_groups<BackendDependency>(
-    stream, "target_link_libraries", target.name, bucket_by_visibility(linked),
-    [](std::ostream& out, const BackendDependency& dependency) -> void
-    { out << dependency.target->name; });
+      stream, "target_link_libraries", target.name, bucket_by_visibility(linked),
+      [](std::ostream& out, const BackendDependency& dependency) -> void
+      { out << dependency.target->name; });
 }
 
-auto CMakeBackend::emit_compile_options(std::ostream& stream, const BackendTarget& target) -> void
+auto CMakeBackend::emit_external_dependencies(std::ostream& stream, const BackendTarget& target,
+                                              const BackendGraph& graph) -> void
 {
-  if (target.compile_options.empty())
+  if (target.external_dependencies.empty())
   {
     return;
   }
 
-  emit_visibility_groups<BackendCompileOption>(
-    stream, "target_compile_options", target.name, bucket_by_visibility(target.compile_options),
-    [](std::ostream& out, const BackendCompileOption& option) -> void { out << option.value; });
-}
-
-auto CMakeBackend::emit_link_libraries(std::ostream& stream, const BackendTarget& target) -> void
-{
-  if (target.link_libraries.empty())
+  struct LinkEntry
   {
-    return;
+    std::string name;
+
+    Visibility visibility;
+
+    SourceSpan span;
+  };
+
+  std::vector<LinkEntry> entries;
+
+  for (const auto& external : target.external_dependencies)
+  {
+    const auto& dependency = graph.dependencies[external.index];
+
+    for (auto& name : link_names_for(dependency))
+    {
+      entries.push_back({.name = std::move(name), .visibility = external.visibility, .span = {}});
+    }
   }
 
-  emit_visibility_groups<BackendLinkLibrary>(
-    stream, "target_link_libraries", target.name, bucket_by_visibility(target.link_libraries),
-    [](std::ostream& out, const BackendLinkLibrary& link) -> void { out << link.value; });
+  emit_visibility_groups<LinkEntry>(
+      stream, "target_link_libraries", target.name, bucket_by_visibility(entries),
+      [](std::ostream& out, const LinkEntry& entry) -> void { out << entry.name; });
 }
 
 auto CMakeBackend::emit_aliases(std::ostream& stream, const BackendTarget& target) -> void
@@ -349,9 +534,7 @@ auto CMakeBackend::emit_aliases(std::ostream& stream, const BackendTarget& targe
   if (target.type == TargetType::Executable)
   {
     //
-    // CMake forbids ALIAS on executables. We silently skip rather than emit
-    // a syntactically invalid file; B001 should be raised earlier by the
-    // backend validation pass when it learns about this constraint.
+    // CMake forbids ALIAS on executables.
     //
 
     return;
@@ -363,9 +546,11 @@ auto CMakeBackend::emit_aliases(std::ostream& stream, const BackendTarget& targe
   }
 }
 
-auto CMakeBackend::emit_standards(std::ostream& stream, const BackendTarget& target) -> void
+auto CMakeBackend::emit_target_properties(std::ostream& stream, const BackendTarget& target)
+  -> void
 {
-  const bool any_set = target.cxx_standard || target.c_standard || target.fortran_standard;
+  const bool any_set = target.cxx_standard || target.c_standard || target.fortran_standard ||
+                       target.pic || target.output_name;
 
   if (!any_set)
   {
@@ -389,6 +574,16 @@ auto CMakeBackend::emit_standards(std::ostream& stream, const BackendTarget& tar
     stream << "\n    Fortran_STANDARD " << *target.fortran_standard;
   }
 
+  if (target.pic && *target.pic)
+  {
+    stream << "\n    POSITION_INDEPENDENT_CODE ON";
+  }
+
+  if (target.output_name)
+  {
+    stream << "\n    OUTPUT_NAME \"" << *target.output_name << "\"";
+  }
+
   stream << "\n)\n\n";
 }
 
@@ -396,9 +591,14 @@ auto CMakeBackend::emit_native_blocks(std::ostream& stream, const BackendTarget&
 {
   for (const auto& block : target.native_blocks)
   {
-    stream << block;
+    if (block.backend_tag != "cmake")
+    {
+      continue;
+    }
 
-    if (block.empty() || block.back() != '\n')
+    stream << block.code;
+
+    if (block.code.empty() || block.code.back() != '\n')
     {
       stream << '\n';
     }
@@ -407,123 +607,112 @@ auto CMakeBackend::emit_native_blocks(std::ostream& stream, const BackendTarget&
   }
 }
 
-auto CMakeBackend::emit_directives(std::ostream&                      stream,
-                                   const std::vector<BuildDirective>& directives, size_t indent)
-  -> void
+auto CMakeBackend::emit_tests(std::ostream& stream, const BackendGraph& graph) -> void
 {
-  const std::string padding(indent, ' ');
-
-  for (const auto& directive : directives)
+  if (graph.tests.empty())
   {
-    switch (directive.kind)
+    return;
+  }
+
+  stream << "enable_testing()\n\n";
+
+  for (const auto& test : graph.tests)
+  {
+    if (!test.run)
     {
-      case BuildDirectiveKind::Option:
-      {
-        const auto description =
-          directive.description.empty() ? directive.name : directive.description;
+      continue;
+    }
 
-        stream << padding << "option(" << directive.name << " \"" << description << "\" "
-               << directive.value << ")\n";
-        break;
-      }
+    stream << "add_test(NAME " << test.name << " COMMAND " << test.run->name;
 
-      case BuildDirectiveKind::Variable:
-        stream << padding << "set(" << directive.name << " " << directive.value << ")\n";
-        break;
+    for (const auto& arg : test.args)
+    {
+      stream << ' ' << arg;
+    }
 
-      case BuildDirectiveKind::Message:
-        stream << padding << "message(STATUS \"" << directive.value << "\")\n";
-        break;
+    stream << ")\n";
 
-      case BuildDirectiveKind::NativeBlock:
-        stream << directive.value;
-
-        if (directive.value.empty() || directive.value.back() != '\n')
-        {
-          stream << '\n';
-        }
-
-        break;
-
-      case BuildDirectiveKind::Conditional:
-        stream << padding << "if(" << directive.value << ")\n";
-        emit_directives(stream, directive.then_directives, indent + 4);
-
-        if (!directive.else_directives.empty())
-        {
-          stream << padding << "else()\n";
-          emit_directives(stream, directive.else_directives, indent + 4);
-        }
-
-        stream << padding << "endif()\n";
-        break;
-
-      case BuildDirectiveKind::Include:
-        stream << padding << "include(" << quote_path(directive.value) << ")\n";
-        break;
-
-      case BuildDirectiveKind::FetchContent:
-      {
-        stream << padding << "include(FetchContent)\n";
-
-        stream << padding << "FetchContent_Declare(" << directive.name << '\n';
-
-        for (const auto& argument : directive.arguments)
-        {
-          stream << padding << "    " << fetch_content_key_to_cmake(argument.key) << ' '
-                 << quote_path(argument.value) << '\n';
-        }
-
-        stream << padding << ")\n";
-
-        stream << padding << "FetchContent_MakeAvailable(" << directive.name << ")\n";
-        break;
-      }
-
-      case BuildDirectiveKind::Package:
-        stream << padding << "find_package(" << directive.name << " REQUIRED)\n";
-        break;
-
-      case BuildDirectiveKind::TargetProperty:
-      {
-        if (directive.string_values.empty())
-        {
-          break;
-        }
-
-        const char* keyword = "PRIVATE";
-
-        switch (directive.visibility)
-        {
-          case Visibility::Public:
-            keyword = "PUBLIC";
-            break;
-          case Visibility::Interface:
-            keyword = "INTERFACE";
-            break;
-          case Visibility::Private:
-          case Visibility::Default:
-          default:
-            keyword = "PRIVATE";
-            break;
-        }
-
-        stream << padding << directive.value << '(' << directive.target_name << '\n';
-
-        stream << padding << "    " << keyword << '\n';
-
-        for (const auto& value : directive.string_values)
-        {
-          stream << padding << "        " << value << '\n';
-        }
-
-        stream << padding << ")\n";
-
-        break;
-      }
+    if (test.timeout)
+    {
+      stream << "set_tests_properties(" << test.name << " PROPERTIES TIMEOUT " << *test.timeout
+             << ")\n";
     }
 
     stream << '\n';
+  }
+}
+
+auto CMakeBackend::emit_install(std::ostream& stream, const BackendGraph& graph) -> void
+{
+  std::vector<const BackendTarget*> installable;
+
+  for (const auto* target : graph.targets)
+  {
+    if (target && target->install && target->type != TargetType::Interface)
+    {
+      installable.push_back(target);
+    }
+  }
+
+  if (!installable.empty())
+  {
+    stream << "install(TARGETS";
+
+    for (const auto* target : installable)
+    {
+      stream << ' ' << target->name;
+    }
+
+    stream << ")\n\n";
+  }
+
+  for (const auto& rule : graph.installs)
+  {
+    if (rule.kind == InstallKind::Headers)
+    {
+      for (const auto& file : rule.files)
+      {
+        std::filesystem::path path{file};
+
+        if (path.is_relative() && !rule.root_dir.empty())
+        {
+          path = rule.root_dir / path;
+        }
+
+        const auto rendered = render_path(path, graph, false);
+
+        std::error_code ec;
+
+        if (std::filesystem::is_directory(path, ec))
+        {
+          stream << "install(DIRECTORY " << rendered
+                 << "/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})\n\n";
+        }
+        else
+        {
+          stream << "install(FILES " << rendered
+                 << " DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})\n\n";
+        }
+      }
+
+      continue;
+    }
+
+    stream << "install(FILES";
+
+    for (const auto& file : rule.files)
+    {
+      std::filesystem::path path{file};
+
+      if (path.is_relative() && !rule.root_dir.empty())
+      {
+        path = rule.root_dir / path;
+      }
+
+      stream << "\n    " << render_path(path, graph, false);
+    }
+
+    stream << "\n    DESTINATION " << rule.dir << "\n)\n\n";
   }
 }
 

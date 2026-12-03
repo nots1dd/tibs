@@ -14,7 +14,7 @@ TEST_CASE("property literal parses correctly")
     R"(
             executable "app" {
 
-                cpp_standard 23
+                cpp_std 23
             }
         )";
 
@@ -38,7 +38,7 @@ TEST_CASE("property literal parses correctly")
   auto* property = dynamic_cast<Melon::PropertyNode*>(target->statements[0]);
 
   REQUIRE(property != nullptr);
-  REQUIRE(property->name.view() == "cpp_standard");
+  REQUIRE(property->name.view() == "cpp_std");
 
   auto* literal = dynamic_cast<Melon::LiteralNode*>(property->value);
 

@@ -15,7 +15,8 @@ public:
   auto run(BuildGraph& graph) -> void override;
 
 private:
-  [[nodiscard]] auto normalize_path(const std::filesystem::path& path) const
+  [[nodiscard]] auto normalize_path(const std::filesystem::path& path,
+                                    const std::filesystem::path& root) const
 
     -> std::filesystem::path;
 

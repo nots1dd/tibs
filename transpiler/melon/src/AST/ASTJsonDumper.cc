@@ -1,19 +1,23 @@
 #include <Melon/AST/ASTJsonDumper.hpp>
 
 #include <Melon/AST/ArrayNode.hpp>
+#include <Melon/AST/AttributeNode.hpp>
 #include <Melon/AST/BinaryOpNode.hpp>
-#include <Melon/AST/BuildDirectiveNodes.hpp>
+#include <Melon/AST/DeclarationNodes.hpp>
+#include <Melon/AST/CheckNode.hpp>
+#include <Melon/AST/DependencyNode.hpp>
+#include <Melon/AST/GenerateNode.hpp>
 #include <Melon/AST/IdentifierNode.hpp>
+#include <Melon/AST/InstallNodes.hpp>
 #include <Melon/AST/InterpolatedStringNode.hpp>
 #include <Melon/AST/LiteralNode.hpp>
 #include <Melon/AST/LiteralUtils.hpp>
-#include <Melon/AST/NamespaceNode.hpp>
 #include <Melon/AST/NativeBlockNode.hpp>
-#include <Melon/AST/PackageNode.hpp>
 #include <Melon/AST/ProjectNode.hpp>
 #include <Melon/AST/PropertyNode.hpp>
-#include <Melon/AST/QualifiedIdentifierNode.hpp>
+#include <Melon/AST/SubdirNode.hpp>
 #include <Melon/AST/TargetNode.hpp>
+#include <Melon/AST/TestNode.hpp>
 #include <Melon/AST/TranslationUnit.hpp>
 #include <Melon/AST/UnaryOpNode.hpp>
 
@@ -56,7 +60,7 @@ void ASTJsonDumper::visit_project(ProjectNode& node)
 
   json["statements"] = nlohmann::json::array();
 
-  for (const auto& statement : node.statements)
+  for (auto* statement : node.statements)
   {
     statement->accept(*this);
 
@@ -97,7 +101,7 @@ void ASTJsonDumper::visit_target(TargetNode& node)
 
   json["statements"] = nlohmann::json::array();
 
-  for (const auto& statement : node.statements)
+  for (auto* statement : node.statements)
   {
     statement->accept(*this);
 
@@ -133,6 +137,8 @@ void ASTJsonDumper::visit_native_block(NativeBlockNode& node)
 
     {"kind", "NativeBlock"},
 
+    {"backend", node.backend_tag.view()},
+
     {"code", node.code},
 
     {"span", span_to_json(node.span)}};
@@ -140,20 +146,70 @@ void ASTJsonDumper::visit_native_block(NativeBlockNode& node)
 
 void ASTJsonDumper::visit_option(OptionNode& node)
 {
-  m_current = {{"kind", "Option"},
-               {"name", node.name.view()},
-               {"description", node.description},
-               {"span", span_to_json(node.span)}};
+  nlohmann::json json;
+
+  json["kind"]        = "Option";
+  json["name"]        = node.name.view();
+  json["description"] = node.description;
+  json["span"]        = span_to_json(node.span);
+
+  switch (node.option_type)
+  {
+    case OptionType::Bool:
+      json["option_type"] = "bool";
+      break;
+    case OptionType::Int:
+      json["option_type"] = "int";
+      break;
+    case OptionType::String:
+      json["option_type"] = "string";
+      break;
+    case OptionType::Choice:
+      json["option_type"] = "choice";
+      json["choices"]     = node.choices;
+      break;
+  }
+
+  if (node.default_value)
+  {
+    node.default_value->accept(*this);
+    json["default"] = m_current;
+  }
+
+  m_current = std::move(json);
 }
 
 void ASTJsonDumper::visit_variable(VariableNode& node)
 {
-  m_current = {{"kind", "Variable"}, {"name", node.name.view()}, {"span", span_to_json(node.span)}};
+  nlohmann::json json;
+
+  json["kind"] = "Variable";
+  json["name"] = node.name.view();
+  json["span"] = span_to_json(node.span);
+
+  if (node.value)
+  {
+    node.value->accept(*this);
+    json["value"] = m_current;
+  }
+
+  m_current = std::move(json);
 }
 
 void ASTJsonDumper::visit_message(MessageNode& node)
 {
-  m_current = {{"kind", "Message"}, {"span", span_to_json(node.span)}};
+  nlohmann::json json;
+
+  json["kind"] = "Message";
+  json["span"] = span_to_json(node.span);
+
+  if (node.value)
+  {
+    node.value->accept(*this);
+    json["value"] = m_current;
+  }
+
+  m_current = std::move(json);
 }
 
 void ASTJsonDumper::visit_conditional(ConditionalNode& node)
@@ -162,6 +218,13 @@ void ASTJsonDumper::visit_conditional(ConditionalNode& node)
 
   json["kind"] = "Conditional";
   json["span"] = span_to_json(node.span);
+
+  if (node.condition)
+  {
+    node.condition->accept(*this);
+    json["condition"] = m_current;
+  }
+
   json["then"] = nlohmann::json::array();
   json["else"] = nlohmann::json::array();
 
@@ -180,40 +243,148 @@ void ASTJsonDumper::visit_conditional(ConditionalNode& node)
   m_current = std::move(json);
 }
 
-void ASTJsonDumper::visit_include(IncludeNode& node)
+void ASTJsonDumper::visit_dependency(DependencyNode& node)
 {
   nlohmann::json json;
 
-  json["kind"] = "Include";
-  json["span"] = span_to_json(node.span);
+  json["kind"]     = "Dependency";
+  json["name"]     = node.symbol_name.view();
+  json["package"]  = node.package;
+  json["required"] = node.required;
+  json["span"]     = span_to_json(node.span);
 
-  if (node.path)
+  if (node.version_constraint)
   {
-    node.path->accept(*this);
-    json["path"] = m_current;
+    json["version"] = *node.version_constraint;
+  }
+
+  if (!node.components.empty())
+  {
+    json["components"] = node.components;
+  }
+
+  if (!node.links.empty())
+  {
+    json["links"] = node.links;
+  }
+
+  if (node.fetch)
+  {
+    nlohmann::json fetch;
+
+    if (!node.fetch->git.empty())
+    {
+      fetch["git"] = node.fetch->git;
+    }
+    if (!node.fetch->url.empty())
+    {
+      fetch["url"] = node.fetch->url;
+    }
+    if (!node.fetch->tag.empty())
+    {
+      fetch["tag"] = node.fetch->tag;
+    }
+    if (!node.fetch->hash.empty())
+    {
+      fetch["hash"] = node.fetch->hash;
+    }
+
+    json["fetch"] = std::move(fetch);
   }
 
   m_current = std::move(json);
 }
 
-void ASTJsonDumper::visit_fetch_content(FetchContentNode& node)
+void ASTJsonDumper::visit_generate(GenerateNode& node)
 {
   nlohmann::json json;
 
-  json["kind"]       = "FetchContent";
-  json["name"]       = node.name.view();
-  json["span"]       = span_to_json(node.span);
-  json["properties"] = nlohmann::json::array();
+  json["kind"] = "Generate";
+  json["name"] = node.name.view();
+  json["span"] = span_to_json(node.span);
 
-  for (auto* property : node.properties)
+  if (node.inputs)
   {
-    if (!property)
-    {
-      continue;
-    }
+    node.inputs->accept(*this);
+    json["inputs"] = m_current;
+  }
 
-    property->accept(*this);
-    json["properties"].push_back(m_current);
+  if (node.outputs)
+  {
+    node.outputs->accept(*this);
+    json["outputs"] = m_current;
+  }
+
+  if (node.command)
+  {
+    node.command->accept(*this);
+    json["command"] = m_current;
+  }
+
+  m_current = std::move(json);
+}
+
+void ASTJsonDumper::visit_test(TestNode& node)
+{
+  nlohmann::json json;
+
+  json["kind"] = "Test";
+  json["name"] = node.name.view();
+  json["span"] = span_to_json(node.span);
+
+  if (node.run_target)
+  {
+    node.run_target->accept(*this);
+    json["run"] = m_current;
+  }
+
+  if (node.args)
+  {
+    node.args->accept(*this);
+    json["args"] = m_current;
+  }
+
+  if (node.timeout)
+  {
+    json["timeout"] = *node.timeout;
+  }
+
+  m_current = std::move(json);
+}
+
+void ASTJsonDumper::visit_subdir(SubdirNode& node)
+{
+  m_current = {{"kind", "Subdir"}, {"path", node.path}, {"span", span_to_json(node.span)}};
+}
+
+void ASTJsonDumper::visit_install_headers(InstallHeadersNode& node)
+{
+  nlohmann::json json;
+
+  json["kind"] = "InstallHeaders";
+  json["span"] = span_to_json(node.span);
+
+  if (node.files)
+  {
+    node.files->accept(*this);
+    json["files"] = m_current;
+  }
+
+  m_current = std::move(json);
+}
+
+void ASTJsonDumper::visit_install_data(InstallDataNode& node)
+{
+  nlohmann::json json;
+
+  json["kind"] = "InstallData";
+  json["dir"]  = node.dir;
+  json["span"] = span_to_json(node.span);
+
+  if (node.files)
+  {
+    node.files->accept(*this);
+    json["files"] = m_current;
   }
 
   m_current = std::move(json);
@@ -244,7 +415,7 @@ void ASTJsonDumper::visit_array(ArrayNode& node)
 
   json["elements"] = nlohmann::json::array();
 
-  for (const auto& element : node.elements)
+  for (auto* element : node.elements)
   {
     element->accept(*this);
 
@@ -260,10 +431,12 @@ auto ASTJsonDumper::visit_identifier(IdentifierNode& node) -> void
 
     {"kind", "Identifier"},
 
-    {"name", node.name.view()}};
+    {"name", node.name.view()},
+
+    {"span", span_to_json(node.span)}};
 }
 
-auto ASTJsonDumper::visit_qualified_identifier(QualifiedIdentifierNode& node) -> void
+auto ASTJsonDumper::visit_attribute(AttributeNode& node) -> void
 {
   nlohmann::json parts = nlohmann::json::array();
 
@@ -274,30 +447,25 @@ auto ASTJsonDumper::visit_qualified_identifier(QualifiedIdentifierNode& node) ->
 
   m_current = {
 
-    {"kind", "QualifiedIdentifier"},
+    {"kind", "Attribute"},
 
     {"parts", std::move(parts)},
 
     {"span", span_to_json(node.span)}};
 }
 
-auto ASTJsonDumper::visit_namespace(NamespaceNode& node) -> void
+auto ASTJsonDumper::visit_check(CheckNode& node) -> void
 {
   nlohmann::json json;
 
-  json["kind"] = "Namespace";
+  json["kind"]        = "Check";
+  json["check_kind"]  = node.check_kind.view();
+  json["span"]        = span_to_json(node.span);
 
-  json["name"] = node.name.view();
-
-  json["span"] = span_to_json(node.span);
-
-  json["statements"] = nlohmann::json::array();
-
-  for (const auto& statement : node.statements)
+  if (node.argument)
   {
-    statement->accept(*this);
-
-    json["statements"].push_back(m_current);
+    node.argument->accept(*this);
+    json["argument"] = m_current;
   }
 
   m_current = std::move(json);
@@ -363,11 +531,6 @@ void ASTJsonDumper::visit_interpolated_string(InterpolatedStringNode& node)
   }
 
   m_current = std::move(json);
-}
-
-void ASTJsonDumper::visit_package(PackageNode& node)
-{
-  m_current = {{"kind", "Package"}, {"name", node.name.view()}, {"span", span_to_json(node.span)}};
 }
 
 } // namespace Melon
